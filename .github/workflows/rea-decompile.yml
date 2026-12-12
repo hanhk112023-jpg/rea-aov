@@ -22,7 +22,7 @@ jobs:
       GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
       JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
       GHIDRA_HEADLESS_MAXMEM: "10G"
-      REA_GHIDRA_STARTUP_TIMEOUT_MS: "1800000"
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
     steps:
       - name: Prepare report directory
         id: reports
