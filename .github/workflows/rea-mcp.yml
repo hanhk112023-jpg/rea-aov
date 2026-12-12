@@ -1,0 +1,153 @@
+# Run REA as a real MCP server over streamable HTTP on a GitHub Actions runner,
+# exposed through a cloudflared quick tunnel so an external MCP client drives one
+# long-lived Ghidra session interactively.
+#
+# The tunnel URL is published live by committing mcp-live/connection.json to the
+# `mcp-live` branch, so a client can poll raw.githubusercontent without waiting
+# for job logs (logs are only readable after the job finishes).
+name: REA MCP HTTP
+
+on:
+  workflow_dispatch:
+    inputs:
+      keepalive_minutes:
+        description: "Minutes to keep the MCP server + tunnel alive"
+        required: false
+        default: "45"
+
+permissions:
+  contents: write
+
+jobs:
+  mcp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GHIDRA_VERSION: "12.2"
+      GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+      JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
+      CLOUDFLARED_URL: https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+      GHIDRA_HEADLESS_MAXMEM: "10G"
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
+      REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/.rea-ckpt
+      MCP_PORT: "8765"
+      LIVE_BRANCH: mcp-live
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Install JDK 25
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/jdk"
+          curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
+          tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/jdk/bin/java" -version
+
+      - name: Install Ghidra 12.2
+        run: |
+          set -e
+          curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
+          dir=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          echo "GHIDRA_INSTALL_DIR=$dir" >> "$GITHUB_ENV"
+          test -d "$dir" && echo "Ghidra at $dir"
+
+      - name: Install REA + cloudflared
+        run: |
+          set -e
+          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
+          echo "$RUNNER_TEMP/rea-tool/node_modules/.bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "$CLOUDFLARED_URL" -o "$RUNNER_TEMP/bin/cloudflared"
+          chmod +x "$RUNNER_TEMP/bin/cloudflared"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Doctor (tool listing)
+        run: rea mcp doctor --json 2>&1 | tee "$RUNNER_TEMP/doctor.json" || true
+
+      - name: Start tunnel + MCP HTTP server, publish live URL
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+
+          cloudflared tunnel --url "http://127.0.0.1:${MCP_PORT}" --no-autoupdate \
+            > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+
+          TUNNEL_HOST=""
+          for i in $(seq 1 60); do
+            TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | head -1 | sed 's#https://##')
+            [ -n "$TUNNEL_HOST" ] && break
+            sleep 2
+          done
+          if [ -z "$TUNNEL_HOST" ]; then echo "NO_TUNNEL"; tail -40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
+          echo "tunnel_host=$TUNNEL_HOST"
+
+          nohup rea mcp --http --host 127.0.0.1 --port "${MCP_PORT}" \
+            --allowed-hosts "$TUNNEL_HOST" --allowed-hosts "127.0.0.1" \
+            > "$RUNNER_TEMP/mcp.log" 2>&1 &
+
+          ok=0
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${MCP_PORT}/mcp" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}' 2>/dev/null || true)
+            if echo "$code" | grep -q '200'; then ok=1; break; fi
+            sleep 2
+          done
+          echo "mcp_ready=$ok"
+
+          # publish live connection info as a commit on the mcp-live branch
+          git config user.email "rea-mcp@local"
+          git config user.name "rea-mcp"
+          git checkout -B "$LIVE_BRANCH"
+          mkdir -p mcp-live
+          printf '{"url":"https://%s/mcp","host":"%s","ready":%s,"run_id":"%s","updated":"%s"}\n' \
+            "$TUNNEL_HOST" "$TUNNEL_HOST" "$ok" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" \
+            > mcp-live/connection.json
+          git add mcp-live/connection.json
+          git commit -m "mcp live: $TUNNEL_HOST (run $GITHUB_RUN_ID)"
+          git push -f origin "$LIVE_BRANCH"
+          cat mcp-live/connection.json
+
+      - name: Keep alive
+        shell: bash
+        run: |
+          set -euo pipefail
+          MINUTES="${{ github.event.inputs.keepalive_minutes }}"
+          MINUTES="${MINUTES:-45}"
+          DEADLINE=$(( $(date +%s) + MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            if [ -f /tmp/REA_STOP ]; then echo "stop file seen"; break; fi
+            tail -3 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
+            sleep 30
+          done
+          echo "keepalive ended"
+
+      - name: Mark live URL down
+        if: always()
+        shell: bash
+        run: |
+          git config user.email "rea-mcp@local"; git config user.name "rea-mcp"
+          git fetch origin "$LIVE_BRANCH" || true
+          git checkout -B "$LIVE_BRANCH" "origin/$LIVE_BRANCH" 2>/dev/null || git checkout -B "$LIVE_BRANCH"
+          mkdir -p mcp-live
+          printf '{"url":null,"ready":false,"run_id":"%s","updated":"%s"}\n' "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" > mcp-live/connection.json
+          git add mcp-live/connection.json
+          git commit -m "mcp down (run $GITHUB_RUN_ID)" || true
+          git push -f origin "$LIVE_BRANCH" || true
+
+      - name: Dump logs
+        if: always()
+        run: |
+          echo "=== mcp.log (tail) ==="; tail -60 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
+          echo "=== cloudflared.log (tail) ==="; tail -20 "$RUNNER_TEMP/cloudflared.log" 2>/dev/null || true
