@@ -84,8 +84,8 @@ jobs:
             > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
 
           TUNNEL_HOST=""
-          for i in $(seq 1 60); do
-            TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | head -1 | sed 's#https://##')
+          for i in $(seq 1 90); do
+            TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" 2>/dev/null | head -1 | sed 's#https://##' || true)
             [ -n "$TUNNEL_HOST" ] && break
             sleep 2
           done
