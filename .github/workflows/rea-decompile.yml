@@ -1,0 +1,126 @@
+# Decompile the YONG38 licence layer inside AWSS3.framework with REA + Ghidra.
+#
+# The target is a 72 MB decrypted arm64 Mach-O (cryptid=0). Ghidra auto-analysis
+# of a binary this size is heavy, so the first call imports it once and saves a
+# packed checkpoint; every later decompile restores that checkpoint instead of
+# re-analysing. Output is one JSON file per function.
+name: REA decompile AWSS3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GHIDRA_VERSION: "12.2"
+      GHIDRA_ZIP: ghidra_12.2_PUBLIC_20261016.zip
+      GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+      JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
+      GHIDRA_HEADLESS_MAXMEM: "10G"
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: "1800000"
+    steps:
+      - name: Prepare report directory
+        id: reports
+        shell: bash
+        run: |
+          directory=$(mktemp -d "${RUNNER_TEMP:?}/rea-out.XXXXXX")
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Install JDK 25
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/jdk"
+          curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
+          tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/jdk/bin/java" -version
+
+      - name: Install Ghidra 12.2
+        run: |
+          set -e
+          curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
+          dir=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          echo "GHIDRA_INSTALL_DIR=$dir" >> "$GITHUB_ENV"
+          test -d "$dir" && echo "Ghidra at $dir"
+
+      - name: Install REA
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --save-exact rea-agents@7.1.0
+          echo "$RUNNER_TEMP/rea-tool/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Doctor
+        run: rea doctor --json > "${{ steps.reports.outputs.directory }}/doctor.json" 2>&1 || true
+
+      - name: Warm up — import + analyse + checkpoint
+        env:
+          REA_GHIDRA_CHECKPOINT_DIR: ${{ runner.temp }}/rea-ckpt
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+          rea inspect "$GITHUB_WORKSPACE/bin/AWSS3" --provider ghidra --json \
+            > "${{ steps.reports.outputs.directory }}/inspect.json" \
+            2> "${{ steps.reports.outputs.directory }}/inspect.stderr"
+          echo "inspect exit=$?"
+
+      - name: Decompile target functions
+        env:
+          REA_GHIDRA_CHECKPOINT_DIR: ${{ runner.temp }}/rea-ckpt
+        shell: bash
+        run: |
+          OUT="${{ steps.reports.outputs.directory }}"
+          set +e
+          # file offset == analysis address for this Mach-O (__TEXT vmaddr=0, fileoff=0)
+          for spec in \
+            "c304:_serverUdidStatus" \
+            "f5c0:_serverUdidStatus_completion_block" \
+            "fab8:recoverByUdid" \
+            "f71c:resumeVerifyFlow" \
+            "dc4c:refresh" \
+            "10ec0:present_info" \
+            "10b60:presentLoading" \
+            "11580:relinquishToGame" \
+            "177d0:infoClose" ; do
+            off="${spec%%:*}"; name="${spec##*:}"
+            echo "=== $name @ 0x$off ==="
+            rea decompile "$GITHUB_WORKSPACE/bin/AWSS3" --file-offset "0x$off" \
+              --provider ghidra --json --detail complete \
+              > "$OUT/decompile_${name}.json" 2> "$OUT/decompile_${name}.stderr"
+            echo "  exit=$?"
+          done
+
+      - name: List procedures mentioning YONG38
+        env:
+          REA_GHIDRA_CHECKPOINT_DIR: ${{ runner.temp }}/rea-ckpt
+        shell: bash
+        run: |
+          OUT="${{ steps.reports.outputs.directory }}"
+          set +e
+          rea search "$GITHUB_WORKSPACE/bin/AWSS3" "YONG38" --kind procedures \
+            --provider ghidra --json > "$OUT/search_yong38.json" 2> "$OUT/search_yong38.stderr"
+          echo "search exit=$?"
+
+      - name: Upload reports
+        if: ${{ always() && steps.reports.outputs.directory != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rea-output
+          path: ${{ steps.reports.outputs.directory }}
+          if-no-files-found: warn
+          retention-days: 7
