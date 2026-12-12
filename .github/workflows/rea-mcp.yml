@@ -124,10 +124,9 @@ jobs:
           DEADLINE=$(( $(date +%s) + MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             if [ -f /tmp/REA_STOP ]; then echo "stop file seen"; break; fi
-            # heartbeat: confirm the tunnel is still reachable end-to-end
-            hb=$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://${TUNNEL_HOST}/mcp" \
-              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"hb","version":"1"}}}' 2>/dev/null || true)
+            # heartbeat: a bare GET proves tunnel+server alive without creating a
+            # session (initialize would evict the single live client session)
+            hb=$(curl -s -o /dev/null -w '%{http_code}' "https://${TUNNEL_HOST}/mcp" 2>/dev/null || true)
             echo "heartbeat tunnel_http=$hb $(date -u +%FT%TZ)"
             tail -2 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
             sleep 30
