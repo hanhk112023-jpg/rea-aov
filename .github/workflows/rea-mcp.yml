@@ -74,10 +74,10 @@ jobs:
       - name: Doctor (tool listing)
         run: rea mcp doctor --json 2>&1 | tee "$RUNNER_TEMP/doctor.json" || true
 
-      - name: Start tunnel + MCP HTTP server, publish live URL
+      - name: Serve MCP over tunnel (tunnel + server + keepalive in one step)
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
 
           cloudflared tunnel --url "http://127.0.0.1:${MCP_PORT}" --no-autoupdate \
@@ -92,7 +92,7 @@ jobs:
           if [ -z "$TUNNEL_HOST" ]; then echo "NO_TUNNEL"; tail -40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
           echo "tunnel_host=$TUNNEL_HOST"
 
-          nohup rea mcp --http --host 127.0.0.1 --port "${MCP_PORT}" \
+          rea mcp --http --host 127.0.0.1 --port "${MCP_PORT}" \
             --allowed-hosts "$TUNNEL_HOST" --allowed-hosts "127.0.0.1" \
             > "$RUNNER_TEMP/mcp.log" 2>&1 &
 
@@ -106,7 +106,6 @@ jobs:
           done
           echo "mcp_ready=$ok"
 
-          # publish live connection info as a commit on the mcp-live branch
           git config user.email "rea-mcp@local"
           git config user.name "rea-mcp"
           git checkout -B "$LIVE_BRANCH"
@@ -115,23 +114,26 @@ jobs:
             "$TUNNEL_HOST" "$TUNNEL_HOST" "$ok" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" \
             > mcp-live/connection.json
           git add mcp-live/connection.json
-          git commit -m "mcp live: $TUNNEL_HOST (run $GITHUB_RUN_ID)"
-          git push -f origin "$LIVE_BRANCH"
+          git commit -m "mcp live: $TUNNEL_HOST (run $GITHUB_RUN_ID)" || true
+          git push -f origin "$LIVE_BRANCH" || true
           cat mcp-live/connection.json
 
-      - name: Keep alive
-        shell: bash
-        run: |
-          set -euo pipefail
+          # keepalive in the SAME step so background tunnel/server are not reaped
           MINUTES="${{ github.event.inputs.keepalive_minutes }}"
           MINUTES="${MINUTES:-45}"
           DEADLINE=$(( $(date +%s) + MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             if [ -f /tmp/REA_STOP ]; then echo "stop file seen"; break; fi
-            tail -3 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
+            # heartbeat: confirm the tunnel is still reachable end-to-end
+            hb=$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://${TUNNEL_HOST}/mcp" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"hb","version":"1"}}}' 2>/dev/null || true)
+            echo "heartbeat tunnel_http=$hb $(date -u +%FT%TZ)"
+            tail -2 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
             sleep 30
           done
           echo "keepalive ended"
+
 
       - name: Mark live URL down
         if: always()
