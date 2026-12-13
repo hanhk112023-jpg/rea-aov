@@ -1,7 +1,12 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "49067086769",
-  "updated": "2026-12-13T04:54:02Z"
+  "url": "https://prague-marco-packaging-potatoes.trycloudflare.com/mcp",
+  "health_url": "https://prague-marco-packaging-potatoes.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "49068892093",
+  "started_at": "2026-12-13T04:57:51Z",
+  "heartbeat_at": "2026-12-13T04:58:04Z",
+  "expires_at": "2026-12-13T10:22:51Z"
 }
