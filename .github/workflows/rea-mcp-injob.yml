@@ -57,10 +57,15 @@ jobs:
         shell: bash
         run: |
           set -e
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          free -h
+          if [ "$(free -m | awk '/Swap:/{print $2}')" -lt 4096 ]; then
+            SW=/swapfile2
+            sudo rm -f "$SW"
+            sudo fallocate -l 8G "$SW" || sudo dd if=/dev/zero of="$SW" bs=1M count=8192
+            sudo chmod 600 "$SW"
+            sudo mkswap "$SW"
+            sudo swapon "$SW"
+          fi
           free -h
 
       - name: Serve MCP + drive in-job client
