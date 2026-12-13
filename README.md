@@ -1,45 +1,30 @@
-# `rea-mcp` — Rust REA MCP Server + Persistent Ghidra 12.2 Bridge
+# `rea-mcp` — Unified Rust Gateway + Full `morluto/rea` (`rea-agents`) + Ghidra 12.2
 
-Dự án viết lại hoàn toàn bằng **Rust** (thay thế Node.js `rea-agents` + bộ script Python/Bash cũ) để phân tích tĩnh Mach-O / ELF / PE tốc độ cao, giải quyết triệt để lỗi tràn RAM (16 GB OOM), tràn ổ đĩa runner và treo ~26 phút/hàm trên Ghidra, đồng thời hỗ trợ **chạy 24/7 trên GitHub Actions** bằng cơ chế nối ca tự động (`watchdog` + overlap handoff).
-
----
-
-## Kiến trúc hệ thống
-
-1. **Tầng phân tích tĩnh 100% Rust (`src/binary/`)**:
-   - Đọc `bin/AWSS3` (72.6 MB ARM64 Mach-O) bằng `memmap2` + `goblin` trong **< 1 giây**.
-   - Tự giải mã `LC_FUNCTION_STARTS`, `LC_SYMTAB`, imports/exports, `__cfstring`, `__objc_selrefs`, `__objc_classlist` / `__objc_catlist` (hỗ trợ cả `small_method_list_t` relative của Apple & PAC/chained-fixups).
-   - Disassembly ARM64/x86_64 bằng `capstone` kèm chú thích thông minh `ADRP+ADD/LDR` (`@"string"`, `sel "selector"`, `got:symbol`) và quét `xrefs_to` ARM64 tốc độ cao.
-2. **Cầu nối Ghidra 12.2 bền vững (`ghidra/ReaDecompileBridge.java` + `src/ghidra/`)**:
-   - Chỉ gọi `analyzeHeadless ... -import -noanalysis` **1 lần duy nhất** theo SHA-256 (lưu cache `rea-cache/ghidra/`).
-   - Giữ **1 tiến trình Java bridge duy nhất** giao tiếp qua loopback TCP (`127.0.0.1`), tự động disassemble + `CreateFunctionCmd` + `DecompInterface` cho **từng hàm được yêu cầu** (~0.3s/hàm khi bridge đã warm) kèm cache JSON hai tầng (RAM + ổ đĩa).
-   - Tự động fallback sang chế độ tái dựng pseudo-C bằng Rust (`native_fallback`) nếu không có Ghidra.
-3. **MCP Server (`src/mcp/`) & CLI (`src/cli/`)**:
-   - Chuẩn **MCP Streamable HTTP** (`POST /mcp`, `GET /mcp`, `DELETE /mcp`) + `--stdio`, hỗ trợ **nhiều session đồng thời** (`DashMap`), khôi phục session tự động sau khi đổi ca 24/7 (`stateless fallback`), kiểm tra `Authorization: Bearer` và chống path traversal.
-   - Endpoint giám sát `GET /health` và `GET /metrics`.
+Dự án kết hợp **Rust MCP Gateway (`rea-mcp`)** với **bản `morluto/rea` (`rea-agents@7.1.0`) đầy đủ** (285+ tools, 6 prompts) và **Ghidra 12.2 Bridge** để chạy 24/7 trên GitHub Actions & mở public:
 
 ---
 
-## 16 MCP Tools hỗ trợ
+## Kiến trúc hợp nhất (Unified Gateway)
 
-| Tool | Chức năng |
-| --- | --- |
-| `binary_session` | Xem trạng thái session hiện tại, binary đang mở, thống kê cache & Ghidra |
-| `open_binary` | Mở file Mach-O / ELF / PE trong workspace (`{ "path": "bin/AWSS3" }`) |
-| `binary_overview` | Tổng quan định dạng, kiến trúc, thư viện liên kết, thống kê lớp Obj-C |
-| `list_segments` | Liệt kê toàn bộ segments và sections (`vmaddr`, `fileoff`, `permissions`) |
-| `list_procedures` | Liệt kê hàm đã khôi phục có phân trang (`limit`, `offset`) |
-| `search_procedures` | Tìm hàm theo chuỗi con hoặc regex |
-| `list_imports` | Liệt kê các hàm import và dylib |
-| `list_exports` | Liệt kê các symbol export |
-| `list_strings` | Liệt kê chuỗi ASCII/UTF-8 đã trích xuất |
-| `search_strings` | Tìm chuỗi theo từ khóa hoặc regex (ví dụ `YONG38`) |
-| `objc_classes` | Xem danh sách class Objective-C, superclass, ivars, properties, methods (`-`/`+`) |
-| `procedure_disassembly` | Disassemble ARM64/x86_64 kèm chú thích chuỗi/selector/callee |
-| `procedure_pseudo_code` | Decompile 1 hàm sang mã C (`provider`: `auto` \| `ghidra` \| `native`, có cache) |
-| `xrefs_to` | Quét cross-reference (`BL`/`B`/`ADRP+ADD`/`LDR`/`ADR` + pointer bảng dữ liệu) |
-| `read_bytes` | Đọc raw bytes (hex + ASCII) tại một địa chỉ ảo |
-| `ghidra_status` | Kiểm tra trạng thái Ghidra bridge và làm nóng (`warmup: true`) |
+1. **Full `morluto/rea` (`rea-agents@7.1.0`) Upstream (`--upstream-rea-bin`)**:
+   - Cung cấp trọn vẹn **285+ tools & 6 prompts** của `morluto/rea` (native, Android/APK, JS/Electron, .NET/IL2CPP, WASM, EVM, SQLite, Frida, YARA, v.v.).
+   - `rea-mcp` đứng trước làm proxy multiplexer: giữ 1 session bền vững tới `rea-agents` và **tự động khởi tạo lại nếu bị evict**, giúp **nhiều client kết nối đồng thời không bao giờ bị lỗi `404 Session not found`**.
+2. **Tầng tăng tốc phân tích tĩnh 100% Rust (`src/binary/`)**:
+   - Đọc `bin/AWSS3` (72.6 MB ARM64 Mach-O) qua `memmap2` + `goblin` trong **< 1 giây** (tránh lỗi 16 GB OOM khi Ghidra auto-analysis toàn binary).
+   - Tự giải mã `LC_FUNCTION_STARTS`, `LC_SYMTAB`, Objective-C (`__objc_classlist`, `small_method_list_t`, `__objc_selrefs`, `__cfstring`), Capstone disassembly có chú thích và ARM64 `xrefs_to`.
+3. **Upload file từ xa qua MCP (`upload_binary` & `open_binary_url`)**:
+   - Cho phép gửi trực tiếp binary/APK/JS/SQLite/WASM từ máy client lên server qua base64 hoặc URL để dịch ngược ngay mà không cần commit vào repo.
+4. **Cầu nối Ghidra 12.2 bền vững (`ghidra/ReaDecompileBridge.java` + `src/ghidra/`)**:
+   - Chỉ `-import -noanalysis` **1 lần duy nhất** theo SHA-256 (lưu cache `rea-cache/ghidra/`).
+   - Giữ 1 JVM bridge qua loopback TCP để decompile **từng hàm** (~0.3s/hàm khi warm) kèm cache JSON hai tầng và fallback Rust nếu thiếu Ghidra.
+
+---
+
+## Tools hợp nhất (295+ tools)
+
+* **Tất cả 285 tools từ `morluto/rea` (`rea-agents@7.1.0`)** + 6 prompts + resources.
+* **Upload & Quản lý từ xa**: `upload_binary`, `open_binary_url`, `ghidra_status`.
+* **Phân tích tĩnh nhanh & tăng tốc Mach-O/ELF/PE**: `binary_session`, `open_binary`, `binary_overview`, `list_segments`, `list_procedures`, `search_procedures`, `list_imports`, `list_exports`, `list_strings`, `search_strings`, `objc_classes`, `procedure_disassembly`, `procedure_pseudo_code`, `xrefs_to`, `read_bytes` (có thể truyền `"backend": "upstream"` để ép đi thẳng qua `rea-agents`).
 
 ---
 
@@ -58,21 +43,22 @@ cargo build --release
 # Decompile 1 hàm cục bộ
 ./target/release/rea-mcp decompile bin/AWSS3 --target 0xc304 --provider auto
 
-# Chạy MCP Server (HTTP Streamable)
+# Chạy MCP Gateway hợp nhất (kèm full rea-agents + Ghidra bridge)
 ./target/release/rea-mcp serve \
   --host 127.0.0.1 \
   --port 8765 \
   --default-binary bin/AWSS3 \
+  --upstream-rea-bin /path/to/node_modules/.bin/rea \
   --preload-ghidra
 
 # Chạy MCP Server qua stdio (cho Claude Desktop / Cursor / IDE)
-./target/release/rea-mcp serve --stdio --default-binary bin/AWSS3
+./target/release/rea-mcp serve --stdio --default-binary bin/AWSS3 --upstream-rea-bin /path/to/node_modules/.bin/rea
 
 # Gọi thử từ CLI client
 ./target/release/rea-mcp client http://127.0.0.1:8765/mcp list
 ./target/release/rea-mcp client http://127.0.0.1:8765/mcp call procedure_pseudo_code '{"procedure":"0xc304"}'
 
-# Chạy batch decompile hàng loạt (thay thế mcp_drive.py / mcp_injob.py)
+# Chạy batch decompile hàng loạt
 ./target/release/rea-mcp drive --url http://127.0.0.1:8765/mcp --binary bin/AWSS3 --out rea-mcp-out
 ```
 

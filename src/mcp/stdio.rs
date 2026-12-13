@@ -47,5 +47,8 @@ pub async fn run_stdio_server(state: Arc<McpServerState>) -> Result<(), ReaError
     }
 
     state.ghidra.shutdown().await;
+    if let Some(ref up) = state.upstream {
+        up.shutdown().await;
+    }
     Ok(())
 }

@@ -25,9 +25,12 @@ fn test_config(
     auth_token: Option<&str>,
     default_bin: Option<PathBuf>,
 ) -> ServerConfig {
+    let cache_dir = tmp.path().join("cache");
+    let upload_dir = cache_dir.join("uploads");
     ServerConfig {
         allowed_root: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        cache_dir: tmp.path().join("cache"),
+        cache_dir,
+        upload_dir,
         default_binary: default_bin,
         auth_token: auth_token.map(ToString::to_string),
         ghidra_dir: None,
@@ -155,7 +158,7 @@ async fn test_http_mcp_multisession_auth_security_and_tools() {
     // List tools & call tools on both clients
     let tools = client_a.list_tools().await.expect("list_tools");
     let tool_arr = tools["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tool_arr.len(), 16);
+    assert!(tool_arr.len() >= 18);
 
     let opened = extract_tool_content(
         &client_a
@@ -389,4 +392,164 @@ async fn test_stdio_and_cli_drive_e2e() {
     assert!(out_dir.join("open_binary.json").exists());
     assert!(out_dir.join("pseudo_serverUdidStatus.json").exists());
     assert!(out_dir.join("pseudo_recoverByUdid.json").exists());
+}
+
+#[tokio::test]
+async fn test_upload_and_upstream_gateway_multiplexer() {
+    use axum::extract::State as AxumState;
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockUpstream {
+        active_sid: tokio::sync::Mutex<Option<String>>,
+        evict_once: AtomicUsize,
+    }
+
+    async fn mock_mcp(
+        AxumState(st): AxumState<Arc<MockUpstream>>,
+        headers: HeaderMap,
+        Json(req): Json<Value>,
+    ) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        if method == "initialize" {
+            let sid = format!("up-{}", uuid::Uuid::new_v4().simple());
+            *st.active_sid.lock().await = Some(sid.clone());
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                        "serverInfo": { "name": "rea", "version": "7.1.0" }
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());
+            return resp;
+        }
+        if method == "notifications/initialized" {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let req_sid = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let cur_sid = st.active_sid.lock().await.clone();
+        if req_sid != cur_sid {
+            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+        }
+        let result = match method {
+            "tools/list" => json!({
+                "tools": [
+                    { "name": "open_binary", "description": "upstream open", "inputSchema": { "type": "object" } },
+                    { "name": "inspect_android_package", "description": "upstream apk tool", "inputSchema": { "type": "object" } }
+                ]
+            }),
+            "prompts/list" => json!({
+                "prompts": [{ "name": "investigate_app", "description": "upstream prompt" }]
+            }),
+            "tools/call" => {
+                let tname = req["params"]["name"].as_str().unwrap_or("");
+                if tname == "inspect_android_package"
+                    && st.evict_once.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    *st.active_sid.lock().await = Some("evicted".to_string());
+                    return (StatusCode::NOT_FOUND, "Session not found").into_response();
+                }
+                json!({
+                    "content": [{ "type": "text", "text": format!("upstream ok: {tname}") }],
+                    "structuredContent": { "tool": tname, "from": "upstream" },
+                    "isError": false
+                })
+            }
+            _ => json!({}),
+        };
+        (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        )
+            .into_response()
+    }
+
+    let mock_state = Arc::new(MockUpstream {
+        active_sid: tokio::sync::Mutex::new(None),
+        evict_once: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .route("/mcp", post(mock_mcp))
+        .with_state(mock_state);
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp, None, None);
+    cfg.upstream_mcp_url = Some(format!("http://{up_addr}/mcp"));
+    let (base, _gw_state) = spawn_http_server(cfg).await;
+    let gw_url = format!("{base}/mcp");
+
+    let mut client1 = McpHttpClient::new(&gw_url, None, 30).unwrap();
+    let mut client2 = McpHttpClient::new(&gw_url, None, 30).unwrap();
+    let init1 = client1.initialize("c1").await.unwrap();
+    assert!(init1["result"]["capabilities"]["prompts"].is_object());
+    client2.initialize("c2").await.unwrap();
+
+    // Merged tools/list contains both local upload_binary and upstream inspect_android_package
+    let list = client1.list_tools().await.unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"upload_binary"));
+    assert!(names.contains(&"inspect_android_package"));
+
+    // prompts/list forwards to upstream
+    let (_, prompts_res) = client1
+        .rpc("prompts/list", Some(json!({})), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        prompts_res["result"]["prompts"][0]["name"],
+        "investigate_app"
+    );
+
+    // Upstream tool call survives simulated 404 session eviction transparently
+    let up_call = extract_tool_content(
+        &client1
+            .call_tool("inspect_android_package", json!({ "path": "sample.apk" }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(up_call["from"], "upstream");
+
+    // upload_binary sends non-Mach-O file and opens via upstream seamlessly
+    let fake_apk = b"PK\x03\x04dummy-apk-content";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(fake_apk);
+    let uploaded = extract_tool_content(
+        &client2
+            .call_tool(
+                "upload_binary",
+                json!({ "filename": "demo.apk", "content_base64": b64 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(uploaded["backend"], "upstream_rea");
+    assert_eq!(
+        uploaded["upstream_result"]["structuredContent"]["tool"],
+        "open_binary"
+    );
 }

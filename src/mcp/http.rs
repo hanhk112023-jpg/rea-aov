@@ -193,6 +193,10 @@ async fn mcp_delete(State(state): State<Arc<McpServerState>>, headers: HeaderMap
 
 async fn health_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_json::Value> {
     let ghidra = state.ghidra.status().await;
+    let upstream = match state.upstream {
+        Some(ref up) => Some(up.status().await),
+        None => None,
+    };
     let default_bin = state.default_loaded_binary().map(|b| {
         json!({
             "path": b.path.display().to_string(),
@@ -208,6 +212,7 @@ async fn health_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_
         "active_sessions": state.sessions.len(),
         "default_binary": default_bin,
         "ghidra": ghidra,
+        "upstream": upstream,
         "cache": state.cache.stats()
     }))
 }

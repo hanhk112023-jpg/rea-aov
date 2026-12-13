@@ -4,15 +4,51 @@ use crate::binary::{hex_addr, parse_address, LoadedBinary};
 use crate::error::ReaError;
 use crate::mcp::types::McpToolSpec;
 use crate::mcp::McpServerState;
+use base64::Engine;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
+
+pub enum ToolOutcome {
+    LocalValue(Value),
+    RawMcpEnvelope(Value),
+}
 
 pub fn tool_catalog() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
+            name: "upload_binary",
+            description: "Upload a binary or target file (base64) directly over MCP to analyze/decompile remotely without committing to git.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Safe filename (e.g. app.dylib, libil2cpp.so, sample.apk)" },
+                    "content_base64": { "type": "string", "description": "Base64-encoded file bytes (max 200 MB)" },
+                    "open": { "type": "boolean", "default": true }
+                },
+                "required": ["filename", "content_base64"]
+            }),
+        },
+        McpToolSpec {
+            name: "open_binary_url",
+            description: "Download a binary or target file from an HTTP/HTTPS URL into the server workspace and open it for analysis.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP or HTTPS download URL" },
+                    "filename": { "type": "string", "description": "Optional filename override" }
+                },
+                "required": ["url"]
+            }),
+        },
+        McpToolSpec {
             name: "binary_session",
-            description: "Inspect active MCP session state, loaded binary metadata, cache stats, and Ghidra bridge availability.",
+            description: "Inspect active MCP session state, loaded binary metadata, cache stats, Ghidra bridge, and upstream morluto/rea status.",
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -20,11 +56,12 @@ pub fn tool_catalog() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "open_binary",
-            description: "Open and index a Mach-O, ELF, or PE binary in memory using native Rust parsing (no full Ghidra auto-analysis OOM).",
+            description: "Open and index a binary or app target (Mach-O/ELF/PE natively in Rust, plus sync/fallback to upstream morluto/rea for APK/JS/Electron/SQLite/etc.).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to binary inside workspace root" }
+                    "path": { "type": "string", "description": "Path to binary or target inside workspace/uploads" },
+                    "backend": { "type": "string", "enum": ["auto", "rust", "upstream"], "default": "auto" }
                 },
                 "required": ["path"]
             }),
@@ -235,13 +272,305 @@ pub fn binary_summary_json(bin: &LoadedBinary) -> Value {
     })
 }
 
+fn sanitize_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("uploaded.bin");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "uploaded.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+async fn store_and_open_target(
+    state: &McpServerState,
+    session_id: &str,
+    filename: &str,
+    bytes: &[u8],
+    open_now: bool,
+) -> Result<Value, ReaError> {
+    if bytes.is_empty() {
+        return Err(ReaError::InvalidInput("uploaded file is empty".to_string()));
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(ReaError::InvalidInput(format!(
+            "file size {} exceeds limit {} bytes",
+            bytes.len(),
+            MAX_UPLOAD_BYTES
+        )));
+    }
+    std::fs::create_dir_all(&state.upload_dir_canon)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let sha = hex::encode(hasher.finalize());
+    let safe_name = sanitize_filename(filename);
+    let dest: PathBuf = state
+        .upload_dir_canon
+        .join(format!("{}_{}", &sha[..12], safe_name));
+    std::fs::write(&dest, bytes)?;
+
+    if !open_now {
+        return Ok(json!({
+            "uploaded": true,
+            "path": dest.display().to_string(),
+            "sha256": sha,
+            "size": bytes.len()
+        }));
+    }
+
+    open_target_path(state, session_id, &dest, "auto").await
+}
+
+async fn open_target_path(
+    state: &McpServerState,
+    session_id: &str,
+    path: &Path,
+    backend: &str,
+) -> Result<Value, ReaError> {
+    if backend == "upstream" {
+        let up = state.upstream.as_ref().ok_or_else(|| {
+            ReaError::InvalidInput("upstream morluto/rea server not configured".to_string())
+        })?;
+        let res = up
+            .forward_rpc(
+                "tools/call",
+                Some(json!({
+                    "name": "open_binary",
+                    "arguments": { "path": path.to_string_lossy() }
+                })),
+                Duration::from_secs(120),
+            )
+            .await?;
+        if let Some(mut sess) = state.sessions.get_mut(session_id) {
+            sess.active_binary = None;
+            sess.active_target_path = Some(path.to_path_buf());
+        }
+        return Ok(res);
+    }
+
+    if path.is_dir() {
+        if let Some(ref up) = state.upstream {
+            let res = up
+                .forward_rpc(
+                    "tools/call",
+                    Some(json!({
+                        "name": "open_binary",
+                        "arguments": { "path": path.to_string_lossy() }
+                    })),
+                    Duration::from_secs(60),
+                )
+                .await?;
+            if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                sess.active_binary = None;
+                sess.active_target_path = Some(path.to_path_buf());
+            }
+            return Ok(json!({
+                "path": path.display().to_string(),
+                "kind": "directory_target",
+                "backend": "upstream_rea",
+                "upstream_result": res
+            }));
+        }
+        return Err(ReaError::InvalidInput(format!(
+            "'{}' is a directory (requires upstream morluto/rea)",
+            path.display()
+        )));
+    }
+
+    match state.binaries.open(path) {
+        Ok(bin) => {
+            if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                sess.active_binary = Some(Arc::clone(&bin));
+                sess.active_target_path = Some(path.to_path_buf());
+            }
+            let upstream_synced = if let Some(ref up) = state.upstream {
+                up.sync_open_binary(path).await.is_some()
+            } else {
+                false
+            };
+            let mut summary = binary_summary_json(&bin);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("upstream_synced".to_string(), Value::Bool(upstream_synced));
+            }
+            Ok(summary)
+        }
+        Err(ReaError::BinaryFormat(msg)) => {
+            if let Some(ref up) = state.upstream {
+                let res = up
+                    .forward_rpc(
+                        "tools/call",
+                        Some(json!({
+                            "name": "open_binary",
+                            "arguments": { "path": path.to_string_lossy() }
+                        })),
+                        Duration::from_secs(60),
+                    )
+                    .await?;
+                if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                    sess.active_binary = None;
+                    sess.active_target_path = Some(path.to_path_buf());
+                }
+                Ok(json!({
+                    "path": path.display().to_string(),
+                    "backend": "upstream_rea",
+                    "native_note": msg,
+                    "upstream_result": res
+                }))
+            } else {
+                Err(ReaError::BinaryFormat(msg))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn dispatch_tool_or_upstream(
+    state: &McpServerState,
+    session_id: &str,
+    tool_name: &str,
+    args: Value,
+) -> Result<ToolOutcome, ReaError> {
+    let force_upstream = args
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .is_some_and(|b| b == "upstream")
+        || args
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p == "upstream");
+
+    if force_upstream && tool_name != "open_binary" {
+        if let Some(ref up) = state.upstream {
+            let mut forwarded = args.clone();
+            if let Some(obj) = forwarded.as_object_mut() {
+                obj.remove("backend");
+                if obj.get("provider").and_then(|v| v.as_str()) == Some("upstream") {
+                    obj.remove("provider");
+                }
+            }
+            let res = up
+                .forward_rpc(
+                    "tools/call",
+                    Some(json!({ "name": tool_name, "arguments": forwarded })),
+                    Duration::from_secs(300),
+                )
+                .await?;
+            return Ok(ToolOutcome::RawMcpEnvelope(res));
+        }
+    }
+
+    match dispatch_tool_inner(state, session_id, tool_name, args.clone()).await {
+        Ok(outcome) => Ok(outcome),
+        Err(ReaError::NotFound(_)) => {
+            if let Some(ref up) = state.upstream {
+                let res = up
+                    .forward_rpc(
+                        "tools/call",
+                        Some(json!({ "name": tool_name, "arguments": args })),
+                        Duration::from_secs(300),
+                    )
+                    .await?;
+                Ok(ToolOutcome::RawMcpEnvelope(res))
+            } else {
+                Err(ReaError::NotFound(format!("unknown tool '{tool_name}'")))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn dispatch_tool(
     state: &McpServerState,
     session_id: &str,
     tool_name: &str,
     args: Value,
 ) -> Result<Value, ReaError> {
+    match dispatch_tool_inner(state, session_id, tool_name, args).await? {
+        ToolOutcome::LocalValue(v) => Ok(v),
+        ToolOutcome::RawMcpEnvelope(v) => Ok(v),
+    }
+}
+
+async fn dispatch_tool_inner(
+    state: &McpServerState,
+    session_id: &str,
+    tool_name: &str,
+    args: Value,
+) -> Result<ToolOutcome, ReaError> {
     match tool_name {
+        "upload_binary" => {
+            let filename = get_str(&args, "filename")
+                .ok_or_else(|| ReaError::InvalidInput("missing 'filename' argument".to_string()))?;
+            let b64 = get_str(&args, "content_base64").ok_or_else(|| {
+                ReaError::InvalidInput("missing 'content_base64' argument".to_string())
+            })?;
+            let open_now = get_bool(&args, "open", true);
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .map_err(|e| ReaError::InvalidInput(format!("invalid base64 payload: {e}")))?;
+            let val = store_and_open_target(state, session_id, filename, &bytes, open_now).await?;
+            Ok(ToolOutcome::LocalValue(val))
+        }
+
+        "open_binary_url" => {
+            let url = get_str(&args, "url")
+                .ok_or_else(|| ReaError::InvalidInput("missing 'url' argument".to_string()))?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(ReaError::InvalidInput(
+                    "url must start with http:// or https://".to_string(),
+                ));
+            }
+            let inferred_name = url
+                .split('?')
+                .next()
+                .and_then(|u| u.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("downloaded.bin");
+            let filename = get_str(&args, "filename").unwrap_or(inferred_name);
+
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .map_err(|e| ReaError::Internal(format!("http client init failed: {e}")))?;
+            let resp = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| ReaError::Internal(format!("download failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(ReaError::NotFound(format!(
+                    "download returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            if let Some(len) = resp.content_length() {
+                if len as usize > MAX_UPLOAD_BYTES {
+                    return Err(ReaError::InvalidInput(format!(
+                        "remote file size {len} exceeds max {MAX_UPLOAD_BYTES} bytes"
+                    )));
+                }
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| ReaError::Internal(format!("download body failed: {e}")))?;
+            let val = store_and_open_target(state, session_id, filename, &bytes, true).await?;
+            Ok(ToolOutcome::LocalValue(val))
+        }
+
         "binary_session" => {
             let sess = state.sessions.get(session_id).map(|s| s.clone());
             let bin = sess
@@ -249,29 +578,33 @@ pub async fn dispatch_tool(
                 .and_then(|s| s.active_binary.as_ref().map(Arc::clone))
                 .or_else(|| state.default_loaded_binary());
             let ghidra = state.ghidra.status().await;
-            Ok(json!({
+            let upstream = match state.upstream {
+                Some(ref up) => Some(up.status().await),
+                None => None,
+            };
+            Ok(ToolOutcome::LocalValue(json!({
                 "session_id": session_id,
                 "active_sessions": state.sessions.len(),
+                "active_target_path": sess.as_ref().and_then(|s| s.active_target_path.as_ref()).map(|p| p.display().to_string()),
                 "binary": bin.as_deref().map(binary_summary_json),
                 "cache": state.cache.stats(),
-                "ghidra": ghidra
-            }))
+                "ghidra": ghidra,
+                "upstream": upstream
+            })))
         }
 
         "open_binary" => {
             let raw_path = get_str(&args, "path")
                 .ok_or_else(|| ReaError::InvalidInput("missing 'path' argument".to_string()))?;
+            let backend = get_str(&args, "backend").unwrap_or("auto");
             let path = state.resolve_allowed_path(raw_path)?;
-            let bin = state.binaries.open(&path)?;
-            if let Some(mut sess) = state.sessions.get_mut(session_id) {
-                sess.active_binary = Some(Arc::clone(&bin));
-            }
-            Ok(binary_summary_json(&bin))
+            let val = open_target_path(state, session_id, &path, backend).await?;
+            Ok(ToolOutcome::LocalValue(val))
         }
 
         "binary_overview" => {
             let bin = state.session_binary(session_id)?;
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "overview": binary_summary_json(&bin),
                 "libraries": bin.libraries,
                 "top_objc_classes": bin.objc_classes.iter().take(25).map(|c| json!({
@@ -279,7 +612,7 @@ pub async fn dispatch_tool(
                     "instance_methods": c.instance_methods.len(),
                     "class_methods": c.class_methods.len()
                 })).collect::<Vec<_>>()
-            }))
+            })))
         }
 
         "list_segments" => {
@@ -312,12 +645,12 @@ pub async fn dispatch_tool(
                     })
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "segments_count": segs.len(),
                 "sections_count": secs.len(),
                 "segments": segs,
                 "sections": secs
-            }))
+            })))
         }
 
         "list_procedures" => {
@@ -339,12 +672,12 @@ pub async fn dispatch_tool(
                     })
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "total": total,
                 "offset": offset,
                 "count": items.len(),
                 "procedures": items
-            }))
+            })))
         }
 
         "search_procedures" => {
@@ -389,11 +722,11 @@ pub async fn dispatch_tool(
                     }
                 }
             }
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "query": query,
                 "count": results.len(),
                 "matches": results
-            }))
+            })))
         }
 
         "list_imports" => {
@@ -428,13 +761,13 @@ pub async fn dispatch_tool(
                     })
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "total": total,
                 "offset": offset,
                 "count": items.len(),
                 "libraries": bin.libraries,
                 "imports": items
-            }))
+            })))
         }
 
         "list_exports" => {
@@ -464,12 +797,12 @@ pub async fn dispatch_tool(
                     })
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "total": total,
                 "offset": offset,
                 "count": items.len(),
                 "exports": items
-            }))
+            })))
         }
 
         "list_strings" => {
@@ -496,12 +829,12 @@ pub async fn dispatch_tool(
                     })
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "total": total,
                 "offset": offset,
                 "count": items.len(),
                 "strings": items
-            }))
+            })))
         }
 
         "search_strings" => {
@@ -546,11 +879,11 @@ pub async fn dispatch_tool(
                     }
                 }
             }
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "query": query,
                 "count": hits.len(),
                 "matches": hits
-            }))
+            })))
         }
 
         "objc_classes" => {
@@ -612,11 +945,11 @@ pub async fn dispatch_tool(
                 }
             }
 
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "total_classes": bin.objc_classes.len(),
                 "count": out.len(),
                 "classes": out
-            }))
+            })))
         }
 
         "procedure_disassembly" => {
@@ -629,7 +962,7 @@ pub async fn dispatch_tool(
 
             let res = bin.resolve_procedure(proc_spec)?;
             let dis = disassemble_procedure(&bin, &res.name, res.address, max_bytes, max_insns)?;
-            Ok(serde_json::to_value(dis)?)
+            Ok(ToolOutcome::LocalValue(serde_json::to_value(dis)?))
         }
 
         "procedure_pseudo_code" => {
@@ -652,7 +985,7 @@ pub async fn dispatch_tool(
                 timeout_sec,
             )
             .await?;
-            Ok(val)
+            Ok(ToolOutcome::LocalValue(val))
         }
 
         "xrefs_to" => {
@@ -702,12 +1035,12 @@ pub async fn dispatch_tool(
                     .await
                     .map_err(|e| ReaError::Internal(format!("xref scan task panicked: {e}")))?;
 
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "target": label,
                 "target_va": hex_addr(target_va),
                 "count": xrefs.len(),
                 "xrefs": xrefs
-            }))
+            })))
         }
 
         "read_bytes" => {
@@ -729,13 +1062,13 @@ pub async fn dispatch_tool(
                     }
                 })
                 .collect();
-            Ok(json!({
+            Ok(ToolOutcome::LocalValue(json!({
                 "address": hex_addr(va),
                 "file_offset": bin.va_to_file_offset(va).map(|o| hex_addr(o as u64)),
                 "size": bytes.len(),
                 "hex": hex::encode(bytes),
                 "ascii": ascii
-            }))
+            })))
         }
 
         "ghidra_status" => {
@@ -745,7 +1078,7 @@ pub async fn dispatch_tool(
                 state.ghidra.warmup(&bin).await?;
             }
             let st = state.ghidra.status().await;
-            Ok(serde_json::to_value(st)?)
+            Ok(ToolOutcome::LocalValue(serde_json::to_value(st)?))
         }
 
         other => Err(ReaError::NotFound(format!("unknown tool '{other}'"))),

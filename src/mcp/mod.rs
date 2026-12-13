@@ -2,6 +2,7 @@ pub mod http;
 pub mod stdio;
 pub mod tools;
 pub mod types;
+pub mod upstream;
 
 use crate::binary::{BinaryRegistry, LoadedBinary};
 use crate::cache::AnalysisCache;
@@ -9,12 +10,15 @@ use crate::config::ServerConfig;
 use crate::error::ReaError;
 use crate::ghidra::GhidraManager;
 use crate::mcp::types::{JsonRpcRequest, JsonRpcResponse};
+use crate::mcp::upstream::UpstreamMcpBridge;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -23,6 +27,7 @@ pub struct McpSession {
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
     pub active_binary: Option<Arc<LoadedBinary>>,
+    pub active_target_path: Option<PathBuf>,
     pub client_name: Option<String>,
 }
 
@@ -48,11 +53,13 @@ impl Default for ServerMetrics {
 pub struct McpServerState {
     pub config: ServerConfig,
     pub allowed_root_canon: PathBuf,
+    pub upload_dir_canon: PathBuf,
     pub default_binary_canon: Option<PathBuf>,
     pub sessions: DashMap<String, McpSession>,
     pub binaries: BinaryRegistry,
     pub cache: Arc<AnalysisCache>,
     pub ghidra: Arc<GhidraManager>,
+    pub upstream: Option<Arc<UpstreamMcpBridge>>,
     pub metrics: Arc<ServerMetrics>,
 }
 
@@ -60,6 +67,9 @@ impl McpServerState {
     pub fn new(config: ServerConfig) -> Result<Self, ReaError> {
         let allowed_root_canon = std::fs::canonicalize(&config.allowed_root)
             .unwrap_or_else(|_| config.allowed_root.clone());
+        let _ = std::fs::create_dir_all(&config.upload_dir);
+        let upload_dir_canon =
+            std::fs::canonicalize(&config.upload_dir).unwrap_or_else(|_| config.upload_dir.clone());
         let default_binary_canon = config
             .default_binary
             .as_ref()
@@ -75,14 +85,30 @@ impl McpServerState {
             }
         }
 
+        let upstream = if config.upstream_mcp_url.is_some() || config.upstream_rea_bin.is_some() {
+            let url = config
+                .upstream_mcp_url
+                .clone()
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", config.upstream_port));
+            Some(Arc::new(UpstreamMcpBridge::new(
+                url,
+                config.upstream_rea_bin.clone(),
+                config.upstream_port,
+            )?))
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             allowed_root_canon,
+            upload_dir_canon,
             default_binary_canon,
             sessions: DashMap::new(),
             binaries,
             cache,
             ghidra,
+            upstream,
             metrics: Arc::new(ServerMetrics::default()),
         })
     }
@@ -101,6 +127,7 @@ impl McpServerState {
         let id = id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = Utc::now();
         let active_binary = self.default_loaded_binary();
+        let active_target_path = self.default_binary_canon.clone();
         self.sessions.insert(
             id.clone(),
             McpSession {
@@ -108,6 +135,7 @@ impl McpServerState {
                 created_at: now,
                 last_used_at: now,
                 active_binary,
+                active_target_path,
                 client_name,
             },
         );
@@ -149,6 +177,7 @@ impl McpServerState {
             .map_err(|e| ReaError::NotFound(format!("{}: {e}", candidate.display())))?;
 
         let allowed = canon.starts_with(&self.allowed_root_canon)
+            || canon.starts_with(&self.upload_dir_canon)
             || self
                 .default_binary_canon
                 .as_ref()
@@ -173,8 +202,35 @@ impl McpServerState {
             return Ok(def);
         }
         Err(ReaError::InvalidInput(
-            "no binary open in session; call open_binary first".to_string(),
+            "no native binary open in session; call open_binary or upload_binary first".to_string(),
         ))
+    }
+
+    pub async fn merged_tools_list(&self) -> Vec<Value> {
+        let local = tools::tool_catalog();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<Value> = Vec::new();
+        for spec in local {
+            seen.insert(spec.name.to_string());
+            if let Ok(v) = serde_json::to_value(spec) {
+                out.push(v);
+            }
+        }
+
+        if let Some(ref up) = self.upstream {
+            let upstream_tools = up.cached_or_fetch_tools().await;
+            for tool in upstream_tools {
+                let name = tool
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !name.is_empty() && seen.insert(name) {
+                    out.push(tool);
+                }
+            }
+        }
+        out
     }
 
     pub async fn handle_rpc(
@@ -215,19 +271,28 @@ impl McpServerState {
 
                 let sid = self.create_session(session_id.map(ToString::to_string), client_name);
                 let proto = match requested_proto {
-                    "2024-11-05" | "2025-03-26" | "2025-06-18" => requested_proto,
+                    "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested_proto,
                     _ => "2025-03-26",
+                };
+                let capabilities = if self.upstream.is_some() {
+                    json!({
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    })
+                } else {
+                    json!({
+                        "tools": { "listChanged": false }
+                    })
                 };
                 let result = json!({
                     "protocolVersion": proto,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
+                    "capabilities": capabilities,
                     "serverInfo": {
                         "name": "rea-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Rust REA MCP server for static Mach-O/ELF/PE analysis, Objective-C recovery, ARM64 xrefs, Capstone disassembly, and persistent Ghidra 12.2 decompilation."
+                    "instructions": "Unified REA MCP Gateway: Rust fast static engine + persistent Ghidra 12.2 bridge + remote binary upload + full upstream morluto/rea (rea-agents) toolset."
                 });
                 Ok((sid, Some(JsonRpcResponse::ok(req.id, result))))
             }
@@ -241,11 +306,40 @@ impl McpServerState {
             }
             "tools/list" => {
                 let sid = self.get_or_ensure_session(session_id)?;
-                let tools = tools::tool_catalog();
+                let tools = self.merged_tools_list().await;
                 Ok((
                     sid,
                     Some(JsonRpcResponse::ok(req.id, json!({ "tools": tools }))),
                 ))
+            }
+            "prompts/list"
+            | "prompts/get"
+            | "resources/list"
+            | "resources/read"
+            | "resources/templates/list" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                if let Some(ref up) = self.upstream {
+                    match up
+                        .forward_rpc(&req.method, req.params, Duration::from_secs(30))
+                        .await
+                    {
+                        Ok(res) => Ok((sid, Some(JsonRpcResponse::ok(req.id, res)))),
+                        Err(e) => Ok((
+                            sid,
+                            Some(JsonRpcResponse::err(req.id, -32603, e.to_string(), None)),
+                        )),
+                    }
+                } else {
+                    Ok((
+                        sid,
+                        Some(JsonRpcResponse::err(
+                            req.id,
+                            -32601,
+                            format!("Method not found (no upstream configured): {}", req.method),
+                            None,
+                        )),
+                    ))
+                }
             }
             "tools/call" => {
                 let sid = self.get_or_ensure_session(session_id)?;
@@ -272,29 +366,30 @@ impl McpServerState {
                     ));
                 }
 
-                let result = tools::dispatch_tool(self, &sid, name, arguments).await;
-                let mcp_payload = match result {
-                    Ok(val) => {
-                        let text =
-                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": val,
-                            "isError": false
-                        })
-                    }
-                    Err(err) => {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        let err_val = err.to_mcp_error_value();
-                        let text = serde_json::to_string_pretty(&err_val)
-                            .unwrap_or_else(|_| err_val.to_string());
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": err_val,
-                            "isError": true
-                        })
-                    }
-                };
+                let mcp_payload =
+                    match tools::dispatch_tool_or_upstream(self, &sid, name, arguments).await {
+                        Ok(tools::ToolOutcome::LocalValue(val)) => {
+                            let text = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| val.to_string());
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": val,
+                                "isError": false
+                            })
+                        }
+                        Ok(tools::ToolOutcome::RawMcpEnvelope(raw_envelope)) => raw_envelope,
+                        Err(err) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            let err_val = err.to_mcp_error_value();
+                            let text = serde_json::to_string_pretty(&err_val)
+                                .unwrap_or_else(|_| err_val.to_string());
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": err_val,
+                                "isError": true
+                            })
+                        }
+                    };
                 if is_notification {
                     Ok((sid, None))
                 } else {

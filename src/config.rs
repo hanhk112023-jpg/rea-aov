@@ -20,12 +20,16 @@ pub struct ServerConfig {
     pub allowed_hosts: Vec<String>,
     pub allow_stateless_fallback: bool,
     pub cache_dir: PathBuf,
+    pub upload_dir: PathBuf,
     pub ghidra_dir: Option<PathBuf>,
     pub ghidra_maxmem: String,
     pub ghidra_script_dir: PathBuf,
     pub ghidra_timeout_sec: u64,
     pub ghidra_startup_timeout_sec: u64,
     pub preload_ghidra: bool,
+    pub upstream_mcp_url: Option<String>,
+    pub upstream_rea_bin: Option<PathBuf>,
+    pub upstream_port: u16,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +38,9 @@ impl Default for ServerConfig {
         let cache_dir = std::env::var_os("REA_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| cwd.join("rea-cache"));
+        let upload_dir = std::env::var_os("REA_UPLOAD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cache_dir.join("uploads"));
         let ghidra_dir = std::env::var_os("GHIDRA_INSTALL_DIR").map(PathBuf::from);
         let ghidra_maxmem =
             std::env::var("GHIDRA_HEADLESS_MAXMEM").unwrap_or_else(|_| "6G".to_string());
@@ -43,6 +50,10 @@ impl Default for ServerConfig {
         let auth_token = std::env::var("MCP_AUTH_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let upstream_mcp_url = std::env::var("UPSTREAM_MCP_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let upstream_rea_bin = std::env::var_os("UPSTREAM_REA_BIN").map(PathBuf::from);
 
         Self {
             host: "127.0.0.1".to_string(),
@@ -54,12 +65,16 @@ impl Default for ServerConfig {
             allowed_hosts: Vec::new(),
             allow_stateless_fallback: true,
             cache_dir,
+            upload_dir,
             ghidra_dir,
             ghidra_maxmem,
             ghidra_script_dir,
             ghidra_timeout_sec: 120,
             ghidra_startup_timeout_sec: 180,
             preload_ghidra: false,
+            upstream_mcp_url,
+            upstream_rea_bin,
+            upstream_port: 8766,
         }
     }
 }

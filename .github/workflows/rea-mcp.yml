@@ -192,6 +192,25 @@ jobs:
       - name: Verify rea-mcp binary
         run: chmod +x ./target/release/rea-mcp && ./target/release/rea-mcp doctor --json
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Cache full morluto/rea (rea-agents@7.1.0)
+        id: rea_npm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v1-rea-agents-7.1.0-linux-x64
+
+      - name: Install full morluto/rea (on cache miss)
+        if: steps.rea_npm_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
+          "$RUNNER_TEMP/rea-tool/node_modules/.bin/rea" --version || true
+
       - name: Restore JDK 25 + Ghidra 12.2 cache
         if: needs.watchdog.outputs.enable_ghidra == 'true'
         id: ghidra_tools_cache
@@ -266,9 +285,11 @@ jobs:
           HANDOFF_LEAD_MINUTES: ${{ needs.watchdog.outputs.handoff_lead_minutes }}
           ENABLE_GHIDRA: ${{ needs.watchdog.outputs.enable_ghidra }}
           DEFAULT_BINARY: ${{ needs.watchdog.outputs.default_binary }}
+          REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/rea-cache/rea-ckpt
+          REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
         run: |
           set -uo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/rea-cache"
+          mkdir -p "$GITHUB_WORKSPACE/rea-cache/rea-ckpt" "$GITHUB_WORKSPACE/rea-cache/uploads"
           RUN_MINS="${RUN_MINUTES:-325}"
           if [ "$RUN_MINS" -gt 340 ]; then RUN_MINS=340; fi
           HANDOFF_MINS="${HANDOFF_LEAD_MINUTES:-10}"
@@ -291,9 +312,13 @@ jobs:
               --default-binary "${GITHUB_WORKSPACE}/${DEFAULT_BINARY}"
               --allowed-root "${GITHUB_WORKSPACE}"
               --cache-dir "${GITHUB_WORKSPACE}/rea-cache"
+              --upload-dir "${GITHUB_WORKSPACE}/rea-cache/uploads"
               --ghidra-script-dir "${GITHUB_WORKSPACE}/ghidra"
               --ghidra-maxmem "${GHIDRA_HEADLESS_MAXMEM}"
             )
+            if [ -x "${RUNNER_TEMP}/rea-tool/node_modules/.bin/rea" ]; then
+              args+=(--upstream-rea-bin "${RUNNER_TEMP}/rea-tool/node_modules/.bin/rea" --upstream-port 8766)
+            fi
             if [ "${ENABLE_GHIDRA}" = "true" ]; then
               args+=(--preload-ghidra)
             fi

@@ -51,6 +51,8 @@ pub enum Commands {
         allowed_hosts: Vec<String>,
         #[arg(long, env = "REA_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
+        #[arg(long, env = "REA_UPLOAD_DIR")]
+        upload_dir: Option<PathBuf>,
         #[arg(long, env = "GHIDRA_INSTALL_DIR")]
         ghidra_dir: Option<PathBuf>,
         #[arg(long, env = "GHIDRA_HEADLESS_MAXMEM", default_value = "6G")]
@@ -65,6 +67,12 @@ pub enum Commands {
         preload_ghidra: bool,
         #[arg(long, default_value_t = false)]
         no_stateless_fallback: bool,
+        #[arg(long, env = "UPSTREAM_MCP_URL")]
+        upstream_mcp_url: Option<String>,
+        #[arg(long, env = "UPSTREAM_REA_BIN")]
+        upstream_rea_bin: Option<PathBuf>,
+        #[arg(long, default_value_t = 8766, env = "UPSTREAM_PORT")]
+        upstream_port: u16,
     },
 
     /// Talk to a running Streamable HTTP MCP server
@@ -176,6 +184,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             auth_token,
             allowed_hosts,
             cache_dir,
+            upload_dir,
             ghidra_dir,
             ghidra_maxmem,
             ghidra_script_dir,
@@ -183,8 +192,14 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             ghidra_startup_timeout_sec,
             preload_ghidra,
             no_stateless_fallback,
+            upstream_mcp_url,
+            upstream_rea_bin,
+            upstream_port,
         } => {
             let defaults = ServerConfig::default();
+            let resolved_cache_dir = cache_dir.unwrap_or(defaults.cache_dir);
+            let resolved_upload_dir =
+                upload_dir.unwrap_or_else(|| resolved_cache_dir.join("uploads"));
             let cfg = ServerConfig {
                 host,
                 port,
@@ -205,16 +220,29 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
                     .filter(|s| !s.is_empty())
                     .collect(),
                 allow_stateless_fallback: !no_stateless_fallback,
-                cache_dir: cache_dir.unwrap_or(defaults.cache_dir),
+                cache_dir: resolved_cache_dir,
+                upload_dir: resolved_upload_dir,
                 ghidra_dir: ghidra_dir.or(defaults.ghidra_dir),
                 ghidra_maxmem,
                 ghidra_script_dir: ghidra_script_dir.unwrap_or(defaults.ghidra_script_dir),
                 ghidra_timeout_sec,
                 ghidra_startup_timeout_sec,
                 preload_ghidra,
+                upstream_mcp_url: upstream_mcp_url.or(defaults.upstream_mcp_url),
+                upstream_rea_bin: upstream_rea_bin.or(defaults.upstream_rea_bin),
+                upstream_port,
             };
 
             let state = Arc::new(McpServerState::new(cfg.clone())?);
+
+            if let Some(ref up) = state.upstream {
+                if let Err(e) = up.start_if_managed().await {
+                    warn!("Upstream morluto/rea startup warning: {e}");
+                } else {
+                    let count = up.cached_or_fetch_tools().await.len();
+                    info!("Upstream morluto/rea bridge ready ({count} upstream tools)");
+                }
+            }
 
             if cfg.transport == TransportMode::Stdio {
                 run_stdio_server(state).await?;
@@ -246,8 +274,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
-                    info!("Shutdown signal received, stopping Ghidra bridge...");
+                    info!("Shutdown signal received, stopping Ghidra & upstream bridges...");
                     shutdown_state.ghidra.shutdown().await;
+                    if let Some(ref up) = shutdown_state.upstream {
+                        up.shutdown().await;
+                    }
                 })
                 .await
                 .map_err(|e| ReaError::Internal(format!("HTTP server error: {e}")))?;
