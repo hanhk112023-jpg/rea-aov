@@ -126,34 +126,29 @@ def main():
     log(f"open_binary -> {st} in {time.time()-t0:.0f}s")
     save("open_binary", {"status": st, "result": text_of(d)})
 
-    for probe in ("binary_overview", "list_segments"):
-        st, d = tool(probe, {}, timeout=600)
-        log(f"{probe} -> {st}")
-        save(probe, {"status": st, "result": text_of(d)})
-
-    # ObjC classes so the YONG38 selector table is visible
-    st, d = tool("get_objc_classes", {}, timeout=600)
-    log(f"get_objc_classes -> {st}")
-    save("objc_classes", {"status": st, "result": text_of(d)})
+    # NOTE: binary_overview / list_segments force a FULL Ghidra auto-analysis of the
+    # 72 MB binary, which exceeds the 16 GB runner and gets the job killed. Skip them;
+    # decompile targeted functions instead (independent_fresh = single-function analysis).
 
     targets = {
         "serverUdidStatus": "0xc304",
-        "serverUdidStatus_completion_block": "0xf5c0",
         "recoverByUdid": "0xfab8",
         "resumeVerifyFlow": "0xf71c",
         "refresh": "0xdc4c",
         "present_info": "0x10ec0",
+        "serverUdidStatus_completion_block": "0xf5c0",
         "presentLoading": "0x10b60",
         "relinquishToGame": "0x11580",
         "infoClose": "0x177d0",
     }
     for name, addr in targets.items():
         log(f"procedure_pseudo_code {name} @ {addr}")
-        st, d = tool("procedure_pseudo_code", {"procedure": addr, "detail": "complete"}, timeout=900)
+        st, d = tool("procedure_pseudo_code",
+                     {"procedure": addr, "analysis": "independent_fresh", "detail": "complete"},
+                     timeout=900)
         save(f"pseudo_{name}", {"addr": addr, "status": st, "result": text_of(d)})
         log(f"  -> {st}")
         if st != 200:
-            # fallback: analyze_function dossier
             st2, d2 = tool("analyze_function", {"procedure": addr, "detail": "complete"}, timeout=900)
             save(f"analyze_{name}", {"addr": addr, "status": st2, "result": text_of(d2)})
             log(f"  analyze fallback -> {st2}")
