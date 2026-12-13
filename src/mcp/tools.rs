@@ -1,6 +1,10 @@
 use crate::binary::disasm::{disassemble_procedure, generate_native_pseudocode};
 use crate::binary::xrefs::find_xrefs_to;
 use crate::binary::{hex_addr, parse_address, LoadedBinary};
+use crate::cli::update::{
+    check_for_rea_update, infer_prefix_from_rea_bin, install_and_activate_rea,
+    read_installed_version, resolve_registry_base, validate_version_spec, UpdateOptions,
+};
 use crate::error::ReaError;
 use crate::ghidra::validate_decompile_entry;
 use crate::mcp::types::McpToolSpec;
@@ -226,6 +230,17 @@ pub fn tool_catalog() -> Vec<McpToolSpec> {
                 "type": "object",
                 "properties": {
                     "warmup": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "update_rea",
+            description: "Check npm for a newer morluto/rea (rea-agents) release and optionally stage, verify via `rea mcp doctor`, activate, and hot-reload the live upstream bridge.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "version": { "type": "string", "default": "latest", "description": "Target npm dist-tag ('latest') or exact semver (e.g. '7.1.0')" },
+                    "check_only": { "type": "boolean", "default": false, "description": "When true, only compares the live upstream version against npm without installing" }
                 }
             }),
         },
@@ -1080,6 +1095,75 @@ async fn dispatch_tool_inner(
             }
             let st = state.ghidra.status().await;
             Ok(ToolOutcome::LocalValue(serde_json::to_value(st)?))
+        }
+
+        "update_rea" => {
+            let raw_ver = get_str(&args, "version").unwrap_or("latest");
+            let version = validate_version_spec(raw_ver)?;
+            let check_only = get_bool(&args, "check_only", false);
+            let registry_base = resolve_registry_base(state.config.npm_registry_url.as_deref());
+
+            let prefix = state
+                .upstream
+                .as_ref()
+                .and_then(|u| u.rea_bin())
+                .and_then(infer_prefix_from_rea_bin);
+            let live_ver = match state.upstream {
+                Some(ref up) => up.status().await.server_version,
+                None => None,
+            };
+            let installed_ver =
+                live_ver.or_else(|| prefix.as_deref().and_then(read_installed_version));
+
+            if check_only {
+                let report = check_for_rea_update(
+                    &registry_base,
+                    &version,
+                    installed_ver,
+                    prefix.as_deref(),
+                )
+                .await?;
+                return Ok(ToolOutcome::LocalValue(serde_json::to_value(report)?));
+            }
+
+            let remote_allowed = std::env::var("REA_ALLOW_REMOTE_UPDATE")
+                .map(|v| {
+                    let trimmed = v.trim();
+                    !trimmed.eq_ignore_ascii_case("false") && trimmed != "0"
+                })
+                .unwrap_or(true);
+            if !remote_allowed {
+                return Err(ReaError::SecurityViolation(
+                    "remote update_rea installation is disabled by REA_ALLOW_REMOTE_UPDATE"
+                        .to_string(),
+                ));
+            }
+
+            let up = state.upstream.as_ref().ok_or_else(|| {
+                ReaError::InvalidInput(
+                    "cannot update rea-agents: upstream morluto/rea bridge is not configured"
+                        .to_string(),
+                )
+            })?;
+            let target_prefix = prefix.ok_or_else(|| {
+                ReaError::InvalidInput(
+                    "cannot update rea-agents live: managed upstream rea binary prefix (node_modules/.bin/rea) is not configured"
+                        .to_string(),
+                )
+            })?;
+
+            let _guard = state.update_lock.lock().await;
+            let report = install_and_activate_rea(
+                UpdateOptions {
+                    prefix: target_prefix,
+                    version,
+                    registry_url: state.config.npm_registry_url.clone(),
+                    force: false,
+                },
+                Some(up.as_ref()),
+            )
+            .await?;
+            Ok(ToolOutcome::LocalValue(serde_json::to_value(report)?))
         }
 
         other => Err(ReaError::NotFound(format!("unknown tool '{other}'"))),

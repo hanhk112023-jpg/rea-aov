@@ -18,6 +18,12 @@ pub struct UpstreamStatus {
     pub process_running: bool,
     pub url: Option<String>,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
     pub cached_tools_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -25,6 +31,9 @@ pub struct UpstreamStatus {
 
 struct UpstreamSession {
     session_id: Option<String>,
+    server_name: Option<String>,
+    server_version: Option<String>,
+    protocol_version: Option<String>,
     tools: Vec<Value>,
     last_opened_path: Option<PathBuf>,
 }
@@ -54,12 +63,19 @@ impl UpstreamMcpBridge {
             child: Mutex::new(None),
             session: Mutex::new(UpstreamSession {
                 session_id: None,
+                server_name: None,
+                server_version: None,
+                protocol_version: None,
                 tools: Vec::new(),
                 last_opened_path: None,
             }),
             last_error: Mutex::new(None),
             seq: AtomicU64::new(1),
         })
+    }
+
+    pub fn rea_bin(&self) -> Option<&Path> {
+        self.rea_bin.as_deref()
     }
 
     pub async fn start_if_managed(&self) -> Result<(), ReaError> {
@@ -123,6 +139,28 @@ impl UpstreamMcpBridge {
             let _ = ch.kill().await;
             let _ = ch.wait().await;
         }
+        drop(guard);
+        let mut sess = self.session.lock().await;
+        sess.session_id = None;
+    }
+
+    pub async fn reload_upstream(&self) -> Result<UpstreamStatus, ReaError> {
+        self.shutdown().await;
+        {
+            let mut sess = self.session.lock().await;
+            sess.session_id = None;
+            sess.tools.clear();
+            sess.server_name = None;
+            sess.server_version = None;
+            sess.protocol_version = None;
+        }
+        if self.rea_bin.is_some() {
+            self.start_if_managed().await?;
+        } else {
+            self.init_new_session().await?;
+            let _ = self.refresh_tools().await;
+        }
+        Ok(self.status().await)
     }
 
     pub async fn status(&self) -> UpstreamStatus {
@@ -141,6 +179,9 @@ impl UpstreamMcpBridge {
             process_running: running,
             url: Some(self.url.clone()),
             session_id: sess.session_id.clone(),
+            server_name: sess.server_name.clone(),
+            server_version: sess.server_version.clone(),
+            protocol_version: sess.protocol_version.clone(),
             cached_tools_count: sess.tools.len(),
             last_error,
         }
@@ -263,6 +304,27 @@ impl UpstreamMcpBridge {
             *self.last_error.lock().await = Some(msg.clone());
             return Err(ReaError::Internal(msg));
         }
+        let rpc_obj = if let Some(arr) = val.as_array() {
+            arr.first().unwrap_or(&val)
+        } else {
+            &val
+        };
+        let init_result = rpc_obj.get("result").unwrap_or(rpc_obj);
+        let server_name = init_result
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let server_version = init_result
+            .get("serverInfo")
+            .and_then(|s| s.get("version"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let protocol_version = init_result
+            .get("protocolVersion")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+
         let sid = new_sid.unwrap_or_else(|| "default".to_string());
         let _ = self
             .raw_post(
@@ -277,6 +339,15 @@ impl UpstreamMcpBridge {
         let reopened_path = {
             let mut sess = self.session.lock().await;
             sess.session_id = Some(sid.clone());
+            if server_name.is_some() {
+                sess.server_name = server_name;
+            }
+            if server_version.is_some() {
+                sess.server_version = server_version;
+            }
+            if protocol_version.is_some() {
+                sess.protocol_version = protocol_version;
+            }
             sess.last_opened_path.clone()
         };
 

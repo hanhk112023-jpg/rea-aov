@@ -31,6 +31,10 @@ on:
         description: "Default binary relative to repo root"
         required: false
         default: "bin/AWSS3"
+      rea_version:
+        description: "morluto/rea (rea-agents) version or npm tag (latest, 7.1.0, ...)"
+        required: false
+        default: "latest"
   schedule:
     - cron: "*/30 * * * *"
 
@@ -47,18 +51,23 @@ jobs:
       run_minutes: ${{ steps.check.outputs.run_minutes }}
       handoff_lead_minutes: ${{ steps.check.outputs.handoff_lead_minutes }}
       default_binary: ${{ steps.check.outputs.default_binary }}
+      rea_version: ${{ steps.check.outputs.rea_version }}
+      update_rollout: ${{ steps.check.outputs.update_rollout }}
+      supersede_run_ids: ${{ steps.check.outputs.supersede_run_ids }}
     steps:
       - name: Evaluate 24/7 watchdog & active shifts
         id: check
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
           MCP_ENABLED: ${{ vars.MCP_247_ENABLED }}
+          REA_AUTO_UPDATE: ${{ vars.REA_AUTO_UPDATE }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_RUN_MINUTES: ${{ inputs.run_minutes }}
           INPUT_HANDOFF_LEAD: ${{ inputs.handoff_lead_minutes }}
           INPUT_ENABLE_GHIDRA: ${{ inputs.enable_ghidra }}
           INPUT_DEFAULT_BINARY: ${{ inputs.default_binary }}
+          INPUT_REA_VERSION: ${{ inputs.rea_version }}
         run: |
           set -euo pipefail
           REPO="${GITHUB_REPOSITORY}"
@@ -72,8 +81,26 @@ jobs:
           echo "handoff_lead_minutes=$HANDOFF_MINS" >> "$GITHUB_OUTPUT"
           echo "default_binary=$DEF_BIN" >> "$GITHUB_OUTPUT"
 
+          RESOLVED_REA_VER="7.1.0"
+          REQ_REA_VER="${INPUT_REA_VERSION:-latest}"
+          if [ "$REQ_REA_VER" = "latest" ] || [ -z "$REQ_REA_VER" ]; then
+            NPM_VER=$(curl -sf --max-time 15 "https://registry.npmjs.org/rea-agents/latest" | jq -r '.version // empty' 2>/dev/null || true)
+            if [[ "$NPM_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              RESOLVED_REA_VER="$NPM_VER"
+            fi
+          elif [[ "$REQ_REA_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            RESOLVED_REA_VER="$REQ_REA_VER"
+          fi
+          echo "Resolved target rea-agents version: $RESOLVED_REA_VER (requested=$REQ_REA_VER)"
+          echo "rea_version=$RESOLVED_REA_VER" >> "$GITHUB_OUTPUT"
+
+          UPDATE_ROLLOUT="false"
+          SUPERSEDE_IDS=""
+
           if [ "$EVENT_NAME" = "schedule" ] && [ "${MCP_ENABLED:-true}" = "false" ]; then
             echo "MCP_247_ENABLED=false -> skipping scheduled run"
+            echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+            echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
             echo "should_start=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -93,6 +120,8 @@ jobs:
                 "https://api.github.com/repos/${REPO}/actions/runs/${rid}/cancel" || true
               echo "Cancelled run $rid"
             done
+            echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+            echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
             echo "should_start=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -102,16 +131,19 @@ jobs:
 
           if [ "$ACTIVE_COUNT" -ge 2 ]; then
             echo "Handoff already active (2+ runs) -> skip"
+            echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+            echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
             echo "should_start=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$ACTIVE_COUNT" -eq 1 ]; then
+          if [ "$ACTIVE_COUNT" -eq 1 ]; then
             CONN_RAW=$(curl -sf \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github.raw+json" \
               "https://api.github.com/repos/${REPO}/contents/mcp-live/connection.json?ref=mcp-live" || true)
 
+            LIVE_TARGET_VER=""
             NOW_EPOCH=$(date -u +%s)
             EXP_EPOCH=0
             HB_EPOCH=0
@@ -120,21 +152,38 @@ jobs:
               READY=$(echo "$CONN_RAW" | jq -r '.ready // false' 2>/dev/null || echo "false")
               EXP_STR=$(echo "$CONN_RAW" | jq -r '.expires_at // empty' 2>/dev/null || true)
               HB_STR=$(echo "$CONN_RAW" | jq -r '.heartbeat_at // empty' 2>/dev/null || true)
+              LIVE_TARGET_VER=$(echo "$CONN_RAW" | jq -r '.rea_target_version // .rea_agents_version // empty' 2>/dev/null || true)
               [ -n "$EXP_STR" ] && EXP_EPOCH=$(date -u -d "$EXP_STR" +%s 2>/dev/null || echo 0)
               [ -n "$HB_STR" ] && HB_EPOCH=$(date -u -d "$HB_STR" +%s 2>/dev/null || echo 0)
             fi
 
-            REM_SEC=$(( EXP_EPOCH - NOW_EPOCH ))
-            HB_AGE=$(( NOW_EPOCH - HB_EPOCH ))
-            echo "Active run healthy? ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE"
-
-            if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2100 ] && [ "$HB_AGE" -lt 360 ]; then
-              echo "Current shift is healthy with >35m remaining -> skip"
-              echo "should_start=false" >> "$GITHUB_OUTPUT"
+            if [ "${REA_AUTO_UPDATE:-true}" != "false" ] && [ -n "$LIVE_TARGET_VER" ] && [ "$LIVE_TARGET_VER" != "$RESOLVED_REA_VER" ]; then
+              UPDATE_ROLLOUT="true"
+              SUPERSEDE_IDS=$(printf '%s\n' "$ACTIVE_IDS" | sed '/^$/d' | paste -sd, -)
+              echo "New rea-agents version detected ($LIVE_TARGET_VER -> $RESOLVED_REA_VER) -> starting rollout shift (will supersede: $SUPERSEDE_IDS)"
+              echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+              echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
+              echo "should_start=true" >> "$GITHUB_OUTPUT"
               exit 0
+            fi
+
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              REM_SEC=$(( EXP_EPOCH - NOW_EPOCH ))
+              HB_AGE=$(( NOW_EPOCH - HB_EPOCH ))
+              echo "Active run healthy? ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE ver=$LIVE_TARGET_VER"
+
+              if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2100 ] && [ "$HB_AGE" -lt 360 ]; then
+                echo "Current shift is healthy with >35m remaining -> skip"
+                echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+                echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
+                echo "should_start=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
           fi
 
+          echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+          echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
           echo "should_start=true" >> "$GITHUB_OUTPUT"
 
   serve:
@@ -194,22 +243,84 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "24.22.1"
+          node-version: "24.x"
           package-manager-cache: false
 
-      - name: Cache full morluto/rea (rea-agents@7.1.0)
+      - name: Restore full morluto/rea (rea-agents) cache
         id: rea_npm_cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/rea-tool
-          key: v1-rea-agents-7.1.0-linux-x64
+          key: v2-rea-agents-${{ needs.watchdog.outputs.rea_version }}-linux-x64
+          restore-keys: |
+            v2-rea-agents-
+            v1-rea-agents-
 
-      - name: Install full morluto/rea (on cache miss)
-        if: steps.rea_npm_cache.outputs.cache-hit != 'true'
+      - name: Install & verify morluto/rea (rea-agents)
+        id: rea_install
+        shell: bash
+        env:
+          TARGET_VER: ${{ needs.watchdog.outputs.rea_version }}
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
-          "$RUNNER_TEMP/rea-tool/node_modules/.bin/rea" --version || true
+          PREFIX="$RUNNER_TEMP/rea-tool"
+          PKG_JSON="$PREFIX/node_modules/rea-agents/package.json"
+          FALLBACK="false"
+
+          cached_ok() {
+            local dir="$1"
+            local bin="$dir/node_modules/.bin/rea"
+            [ -x "$bin" ] || return 1
+            "$bin" mcp doctor --json | jq -e '.healthy == true' >/dev/null 2>&1
+          }
+
+          CACHED_VER=""
+          [ -f "$PKG_JSON" ] && CACHED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || true)
+
+          if [ "$CACHED_VER" = "$TARGET_VER" ] && cached_ok "$PREFIX"; then
+            echo "Using verified cached rea-agents@$CACHED_VER"
+            INSTALLED_VER="$CACHED_VER"
+          else
+            STAGING="$RUNNER_TEMP/rea-tool-staging"
+            rm -rf "$STAGING"
+            mkdir -p "$STAGING"
+            echo "Installing rea-agents@${TARGET_VER}..."
+            if npm install --prefix "$STAGING" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@${TARGET_VER}" \
+              && cached_ok "$STAGING"; then
+              rm -rf "$PREFIX"
+              mv "$STAGING" "$PREFIX"
+              INSTALLED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || echo "$TARGET_VER")
+              echo "Verified rea-agents@$INSTALLED_VER"
+            else
+              echo "::warning::rea-agents@${TARGET_VER} failed install or doctor check; checking rollback..."
+              rm -rf "$STAGING"
+              FALLBACK="true"
+              if [ -n "$CACHED_VER" ] && cached_ok "$PREFIX"; then
+                INSTALLED_VER="$CACHED_VER"
+                echo "Kept restored fallback rea-agents@$INSTALLED_VER"
+              else
+                mkdir -p "$STAGING"
+                npm install --prefix "$STAGING" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@7.1.0"
+                cached_ok "$STAGING"
+                rm -rf "$PREFIX"
+                mv "$STAGING" "$PREFIX"
+                INSTALLED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || echo "7.1.0")
+                echo "Rolled back to baseline rea-agents@7.1.0"
+              fi
+            fi
+          fi
+
+          echo "version=$INSTALLED_VER" >> "$GITHUB_OUTPUT"
+          echo "target_version=$TARGET_VER" >> "$GITHUB_OUTPUT"
+          echo "fallback=$FALLBACK" >> "$GITHUB_OUTPUT"
+
+      - name: Save verified morluto/rea cache
+        if: steps.rea_npm_cache.outputs.cache-hit != 'true' && steps.rea_install.outputs.fallback != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v2-rea-agents-${{ steps.rea_install.outputs.version }}-linux-x64
 
       - name: Restore JDK 25 + Ghidra 12.2 cache
         if: needs.watchdog.outputs.enable_ghidra == 'true'
@@ -285,6 +396,11 @@ jobs:
           HANDOFF_LEAD_MINUTES: ${{ needs.watchdog.outputs.handoff_lead_minutes }}
           ENABLE_GHIDRA: ${{ needs.watchdog.outputs.enable_ghidra }}
           DEFAULT_BINARY: ${{ needs.watchdog.outputs.default_binary }}
+          INSTALLED_REA_VER: ${{ steps.rea_install.outputs.version }}
+          TARGET_REA_VER: ${{ steps.rea_install.outputs.target_version }}
+          REA_UPDATE_FALLBACK: ${{ steps.rea_install.outputs.fallback }}
+          UPDATE_ROLLOUT: ${{ needs.watchdog.outputs.update_rollout }}
+          SUPERSEDE_RUN_IDS: ${{ needs.watchdog.outputs.supersede_run_ids }}
           REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/rea-cache/rea-ckpt
           REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
         run: |
@@ -436,6 +552,20 @@ jobs:
             local auth_req="false"
             [ -n "${MCP_AUTH_TOKEN:-}" ] && auth_req="true"
 
+            local live_rea_ver
+            live_rea_ver=$(curl -sf --max-time 3 "http://127.0.0.1:${MCP_PORT}/health" \
+              | jq -r '.upstream.server_version // empty' 2>/dev/null || true)
+            if [ -z "$live_rea_ver" ]; then
+              live_rea_ver="${INSTALLED_REA_VER:-unknown}"
+            fi
+            local target_rea_ver="${TARGET_REA_VER:-$live_rea_ver}"
+            local fallback_flag="false"
+            [ "${REA_UPDATE_FALLBACK:-false}" = "true" ] && fallback_flag="true"
+            if [ -n "$live_rea_ver" ] && [ "$live_rea_ver" != "${INSTALLED_REA_VER:-}" ] && [ "$live_rea_ver" != "unknown" ]; then
+              target_rea_ver="$live_rea_ver"
+              fallback_flag="false"
+            fi
+
             for retry in 1 2 3; do
               rm -rf "$WT"
               git -C "$GITHUB_WORKSPACE" worktree prune || true
@@ -459,6 +589,9 @@ jobs:
                 --arg started "$STARTED_AT" \
                 --arg hb "$now_ts" \
                 --arg exp "$EXPIRES_AT" \
+                --arg rea_ver "$live_rea_ver" \
+                --arg rea_target "$target_rea_ver" \
+                --argjson rea_fb "$fallback_flag" \
                 '{
                   url: (if $url == "" then null else $url end),
                   health_url: (if $health == "" then null else $health end),
@@ -467,6 +600,9 @@ jobs:
                   tunnel_mode: $mode,
                   ready: $ready,
                   run_id: $run_id,
+                  rea_agents_version: (if $rea_ver == "" or $rea_ver == "unknown" then null else $rea_ver end),
+                  rea_target_version: (if $rea_target == "" or $rea_target == "unknown" then null else $rea_target end),
+                  rea_update_fallback: $rea_fb,
                   started_at: $started,
                   heartbeat_at: $hb,
                   expires_at: $exp
@@ -497,6 +633,21 @@ jobs:
           start_tunnel || echo "Warning: tunnel unavailable; MCP still up locally"
           publish_live "true"
           cat "$WT/mcp-live/connection.json" 2>/dev/null || true
+
+          if [ "${UPDATE_ROLLOUT:-false}" = "true" ] && [ -n "${SUPERSEDE_RUN_IDS:-}" ]; then
+            sleep 5
+            IFS=',' read -ra _OLD_IDS <<< "$SUPERSEDE_RUN_IDS"
+            for rid in "${_OLD_IDS[@]}"; do
+              rid=$(echo "$rid" | tr -d '[:space:]')
+              if [ -n "$rid" ] && [ "$rid" != "$GITHUB_RUN_ID" ]; then
+                curl -sf -X POST \
+                  -H "Authorization: Bearer $GITHUB_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/cancel" || true
+                echo "Superseded old shift run $rid"
+              fi
+            done
+          fi
 
           LAST_HB=$(date +%s)
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -560,7 +711,8 @@ jobs:
                     --arg lead "$HANDOFF_MINS" \
                     --arg ghidra "$ENABLE_GHIDRA" \
                     --arg bin "$DEFAULT_BINARY" \
-                    '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, enable_ghidra:$ghidra, default_binary:$bin}}')" \
+                    --arg rver "latest" \
+                    '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, enable_ghidra:$ghidra, default_binary:$bin, rea_version:$rver}}')" \
                   || echo "Handoff dispatch failed (cron watchdog will cover)"
               else
                 echo "GH_PAT not set -> cron watchdog will start successor shift"

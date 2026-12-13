@@ -61,6 +61,7 @@ pub struct McpServerState {
     pub ghidra: Arc<GhidraManager>,
     pub upstream: Option<Arc<UpstreamMcpBridge>>,
     pub metrics: Arc<ServerMetrics>,
+    pub update_lock: tokio::sync::Mutex<()>,
 }
 
 impl McpServerState {
@@ -110,6 +111,7 @@ impl McpServerState {
             ghidra,
             upstream,
             metrics: Arc::new(ServerMetrics::default()),
+            update_lock: tokio::sync::Mutex::new(()),
         })
     }
 

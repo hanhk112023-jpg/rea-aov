@@ -1,11 +1,16 @@
 pub mod client;
 pub mod drive;
 pub mod fetch;
+pub mod update;
 
 use crate::binary::LoadedBinary;
 use crate::cli::client::{extract_tool_content, McpHttpClient};
 use crate::cli::drive::{default_awss3_targets, load_targets_file, run_drive, DriveConfig};
 use crate::cli::fetch::run_fetch;
+use crate::cli::update::{
+    check_for_rea_update, infer_prefix_from_rea_bin, install_and_activate_rea,
+    read_installed_version, resolve_registry_base, UpdateOptions,
+};
 use crate::config::{ServerConfig, TransportMode};
 use crate::error::ReaError;
 use crate::ghidra::GhidraManager;
@@ -155,6 +160,20 @@ pub enum Commands {
         #[arg(long)]
         token: Option<String>,
     },
+
+    /// Check or update upstream morluto/rea (rea-agents) safely via npm + doctor gate
+    UpdateRea {
+        #[arg(long, env = "REA_TOOL_PREFIX")]
+        prefix: Option<PathBuf>,
+        #[arg(long, default_value = "latest")]
+        version: String,
+        #[arg(long, default_value_t = false)]
+        check_only: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -231,6 +250,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
                 upstream_mcp_url: upstream_mcp_url.or(defaults.upstream_mcp_url),
                 upstream_rea_bin: upstream_rea_bin.or(defaults.upstream_rea_bin),
                 upstream_port,
+                npm_registry_url: defaults.npm_registry_url,
             };
 
             let state = Arc::new(McpServerState::new(cfg.clone())?);
@@ -468,6 +488,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             let ghidra = GhidraManager::new(cfg.clone());
             let ghidra_st = ghidra.status().await;
 
+            let rea_prefix = cfg
+                .upstream_rea_bin
+                .as_deref()
+                .and_then(infer_prefix_from_rea_bin);
+            let rea_agents_ver = rea_prefix.as_deref().and_then(read_installed_version);
             let mem_info = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
                 s.lines()
                     .find(|l| l.starts_with("MemAvailable:"))
@@ -481,16 +506,19 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
                 "mem_available": mem_info,
                 "cache_dir": cfg.cache_dir.display().to_string(),
                 "ghidra_script_dir": cfg.ghidra_script_dir.display().to_string(),
+                "upstream_rea_bin": cfg.upstream_rea_bin.as_ref().map(|p| p.display().to_string()),
+                "rea_agents_version": rea_agents_ver,
             });
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "rea-mcp {} | rust_static=true | capstone=true | java={} | ghidra={} | script={}",
+                    "rea-mcp {} | rust_static=true | capstone=true | java={} | ghidra={} | script={} | rea-agents={}",
                     env!("CARGO_PKG_VERSION"),
                     ghidra_st.java_available,
                     ghidra_st.available,
-                    ghidra_st.script_exists
+                    ghidra_st.script_exists,
+                    rea_agents_ver.as_deref().unwrap_or("none"),
                 );
                 if let Some(m) = mem_info {
                     println!("{m}");
@@ -505,6 +533,53 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             token,
         } => {
             run_fetch(&repo, run_id, &out, token).await?;
+        }
+
+        Commands::UpdateRea {
+            prefix,
+            version,
+            check_only,
+            force,
+            json: as_json,
+        } => {
+            let defaults = ServerConfig::default();
+            let resolved_prefix = prefix.or_else(|| {
+                defaults
+                    .upstream_rea_bin
+                    .as_deref()
+                    .and_then(infer_prefix_from_rea_bin)
+            });
+            let registry_base = resolve_registry_base(defaults.npm_registry_url.as_deref());
+            let report = if check_only {
+                check_for_rea_update(&registry_base, &version, None, resolved_prefix.as_deref())
+                    .await?
+            } else {
+                let target_prefix =
+                    resolved_prefix.unwrap_or_else(|| defaults.cache_dir.join("rea-tool"));
+                install_and_activate_rea(
+                    UpdateOptions {
+                        prefix: target_prefix,
+                        version,
+                        registry_url: defaults.npm_registry_url,
+                        force,
+                    },
+                    None,
+                )
+                .await?
+            };
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "rea-agents: current={} target={} update_available={} updated={} prefix={}",
+                    report.current_version.as_deref().unwrap_or("none"),
+                    report.target_version,
+                    report.update_available,
+                    report.updated,
+                    report.prefix.as_deref().unwrap_or("unspecified"),
+                );
+            }
         }
     }
     Ok(())

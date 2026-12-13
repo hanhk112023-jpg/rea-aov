@@ -1,0 +1,145 @@
+name: REA Auto-Update Check
+
+on:
+  schedule:
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target rea-agents npm version or tag (e.g. latest, 7.1.0)"
+        required: false
+        default: "latest"
+      force_rollout:
+        description: "Trigger REA MCP 24/7 rollout even if version already matches"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  check_and_update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+      REA_AUTO_UPDATE: ${{ vars.REA_AUTO_UPDATE }}
+    steps:
+      - name: Check npm latest vs live rea-agents version
+        id: check
+        shell: bash
+        env:
+          REQ_VER: ${{ inputs.version || 'latest' }}
+          FORCE_ROLLOUT: ${{ inputs.force_rollout || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${REA_AUTO_UPDATE:-true}" = "false" ]; then
+            echo "REA_AUTO_UPDATE=false -> skipping scheduled update check"
+            echo "needs_rollout=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SPEC="${REQ_VER:-latest}"
+          if ! [[ "$SPEC" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid rea-agents version specifier: $SPEC"
+            exit 1
+          fi
+
+          NPM_JSON=$(curl -sf --max-time 20 "https://registry.npmjs.org/rea-agents/${SPEC}")
+          TARGET_VER=$(echo "$NPM_JSON" | jq -r '.version // empty')
+          NODE_ENG=$(echo "$NPM_JSON" | jq -r '.engines.node // empty')
+          if ! [[ "$TARGET_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Failed to parse valid target version from npm response"
+            exit 1
+          fi
+
+          CONN_RAW=$(curl -sf \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/mcp-live/connection.json?ref=mcp-live" || true)
+          LIVE_VER=""
+          LIVE_TARGET=""
+          if [ -n "$CONN_RAW" ]; then
+            LIVE_VER=$(echo "$CONN_RAW" | jq -r '.rea_agents_version // empty' 2>/dev/null || true)
+            LIVE_TARGET=$(echo "$CONN_RAW" | jq -r '.rea_target_version // .rea_agents_version // empty' 2>/dev/null || true)
+          fi
+
+          echo "npm target version: $TARGET_VER (engines.node=$NODE_ENG)"
+          echo "live connection.json version: ${LIVE_VER:-none} (target=${LIVE_TARGET:-none})"
+
+          NEEDS_ROLLOUT="false"
+          if [ "$FORCE_ROLLOUT" = "true" ] || [ -z "$LIVE_TARGET" ] || [ "$LIVE_TARGET" != "$TARGET_VER" ] || [ "$LIVE_VER" != "$TARGET_VER" ]; then
+            NEEDS_ROLLOUT="true"
+          fi
+
+          echo "target_version=$TARGET_VER" >> "$GITHUB_OUTPUT"
+          echo "live_version=${LIVE_VER:-none}" >> "$GITHUB_OUTPUT"
+          echo "needs_rollout=$NEEDS_ROLLOUT" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### REA Auto-Update Check"
+            echo "- **Target npm version**: \`$TARGET_VER\` (node: \`${NODE_ENG:-n/a}\`)"
+            echo "- **Live version**: \`${LIVE_VER:-none}\`"
+            echo "- **Needs rollout**: \`$NEEDS_ROLLOUT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.needs_rollout == 'true'
+        with:
+          node-version: "24.x"
+          package-manager-cache: false
+
+      - name: Stage & smoke-test rea-agents@${{ steps.check.outputs.target_version }}
+        if: steps.check.outputs.needs_rollout == 'true'
+        id: verify
+        shell: bash
+        env:
+          TARGET_VER: ${{ steps.check.outputs.target_version }}
+        run: |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/rea-tool"
+          rm -rf "$PREFIX"
+          mkdir -p "$PREFIX"
+          npm install --prefix "$PREFIX" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@${TARGET_VER}"
+          DOC=$("$PREFIX/node_modules/.bin/rea" mcp doctor --json)
+          echo "$DOC"
+          echo "$DOC" | jq -e '.healthy == true' >/dev/null
+          INSTALLED=$(jq -r '.version // empty' "$PREFIX/node_modules/rea-agents/package.json")
+          echo "version=$INSTALLED" >> "$GITHUB_OUTPUT"
+          {
+            echo "- **Doctor check**: PASSED (\`$INSTALLED\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save pre-warmed rea-agents cache
+        if: steps.check.outputs.needs_rollout == 'true' && steps.verify.outputs.version != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v2-rea-agents-${{ steps.verify.outputs.version }}-linux-x64
+
+      - name: Trigger zero-downtime REA MCP 24/7 rollout
+        if: steps.check.outputs.needs_rollout == 'true'
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGET_VER: ${{ steps.verify.outputs.version || steps.check.outputs.target_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GH_PAT:-}" ]; then
+            curl -sf -X POST \
+              -H "Authorization: Bearer ${GH_PAT}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/dispatches" \
+              -d "$(jq -n --arg ver "$TARGET_VER" '{ref:"main", inputs:{action:"start", rea_version:$ver}}')"
+            echo "Dispatched REA MCP 24/7 rollout for rea-agents@$TARGET_VER"
+            echo "- **Rollout**: Dispatched \`rea-mcp.yml\` with \`rea_version=$TARGET_VER\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "GH_PAT not set -> verified package is cached and 30-min watchdog will roll out rea-agents@$TARGET_VER on next tick"
+            echo "- **Rollout**: Deferred to 30-min \`watchdog\` cron (\`GH_PAT\` not set)" >> "$GITHUB_STEP_SUMMARY"
+          fi

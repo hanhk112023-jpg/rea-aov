@@ -505,7 +505,7 @@ async fn test_upload_and_upstream_gateway_multiplexer() {
     assert!(init1["result"]["capabilities"]["prompts"].is_object());
     client2.initialize("c2").await.unwrap();
 
-    // Merged tools/list contains both local upload_binary and upstream inspect_android_package
+    // Merged tools/list contains local upload_binary, update_rea, and upstream inspect_android_package
     let list = client1.list_tools().await.unwrap();
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -514,7 +514,28 @@ async fn test_upload_and_upstream_gateway_multiplexer() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(names.contains(&"upload_binary"));
+    assert!(names.contains(&"update_rea"));
     assert!(names.contains(&"inspect_android_package"));
+
+    let health: Value = reqwest::Client::new()
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["upstream"]["server_name"], "rea");
+    assert_eq!(health["upstream"]["server_version"], "7.1.0");
+    assert_eq!(health["upstream"]["protocol_version"], "2025-11-25");
+
+    let sess_info = extract_tool_content(
+        &client1
+            .call_tool("binary_session", json!({}))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sess_info["upstream"]["server_version"], "7.1.0");
 
     // prompts/list forwards to upstream
     let (_, prompts_res) = client1
@@ -754,4 +775,167 @@ async fn test_cache_rejects_poisoned_entry() {
     assert_eq!(res["ghidra_name"], "_YONG38_refresh_");
     assert_eq!(res["cached"], false);
     state.ghidra.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_update_rea_check_and_validation() {
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use rea_mcp::cli::update::{
+        check_for_rea_update, infer_prefix_from_rea_bin, validate_version_spec,
+    };
+    use std::path::Path;
+
+    // 1. Validate version specifiers
+    assert_eq!(validate_version_spec("").unwrap(), "latest");
+    assert_eq!(validate_version_spec(" latest ").unwrap(), "latest");
+    assert_eq!(validate_version_spec("7.1.0").unwrap(), "7.1.0");
+    assert_eq!(validate_version_spec("7.2.0-rc.1").unwrap(), "7.2.0-rc.1");
+    for bad in [
+        "7.1.0;id",
+        "../evil",
+        "https://evil.test/pkg.tgz",
+        "@scope/rea-agents",
+        "7.1",
+        "7.1.0 && touch /tmp/x",
+    ] {
+        assert!(
+            validate_version_spec(bad).is_err(),
+            "expected version specifier '{bad}' to be rejected"
+        );
+    }
+
+    // 2. Infer prefix from node_modules/.bin/rea without resolving symlinks
+    assert_eq!(
+        infer_prefix_from_rea_bin(Path::new("/tmp/runner/rea-tool/node_modules/.bin/rea")),
+        Some(PathBuf::from("/tmp/runner/rea-tool"))
+    );
+    assert_eq!(
+        infer_prefix_from_rea_bin(Path::new("node_modules/.bin/rea")),
+        Some(PathBuf::from("."))
+    );
+    assert_eq!(
+        infer_prefix_from_rea_bin(Path::new("/usr/local/bin/rea")),
+        None
+    );
+
+    // 3. Spin up local mock npm registry
+    let npm_app = Router::new()
+        .route(
+            "/rea-agents/latest",
+            get(|| async {
+                Json(json!({
+                    "name": "rea-agents",
+                    "version": "7.2.0",
+                    "engines": { "node": "^22.23.4 || ^24.22.1" },
+                    "dist": { "tarball": "https://registry.npmjs.org/rea-agents/-/rea-agents-7.2.0.tgz" }
+                }))
+            }),
+        )
+        .route(
+            "/rea-agents/7.1.0",
+            get(|| async {
+                Json(json!({
+                    "name": "rea-agents",
+                    "version": "7.1.0",
+                    "engines": { "node": "^22.23.4 || ^24.22.1" }
+                }))
+            }),
+        );
+    let npm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let npm_addr = npm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(npm_listener, npm_app).await;
+    });
+    let reg_url = format!("http://{npm_addr}");
+
+    // Direct check_for_rea_update detection
+    let avail = check_for_rea_update(&reg_url, "latest", Some("7.1.0".to_string()), None)
+        .await
+        .unwrap();
+    assert!(avail.update_available);
+    assert_eq!(avail.target_version, "7.2.0");
+    assert_eq!(avail.previous_version.as_deref(), Some("7.1.0"));
+
+    let same = check_for_rea_update(&reg_url, "latest", Some("7.2.0".to_string()), None)
+        .await
+        .unwrap();
+    assert!(!same.update_available);
+    assert_eq!(same.target_version, "7.2.0");
+
+    // 4. Mock upstream MCP reporting rea v7.1.0 + rea-mcp server with mock registry
+    async fn mock_up(_headers: HeaderMap, Json(req): Json<Value>) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "rea", "version": "7.1.0" }
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert("mcp-session-id", HeaderValue::from_static("up-sid-1"));
+                resp
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": [] }
+            }))
+            .into_response(),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+        }
+    }
+
+    let up_app = Router::new().route("/mcp", post(mock_up));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp, None, None);
+    cfg.upstream_mcp_url = Some(format!("http://{up_addr}/mcp"));
+    cfg.npm_registry_url = Some(reg_url);
+    let (base, _) = spawn_http_server(cfg).await;
+
+    let mut client = McpHttpClient::new(format!("{base}/mcp"), None, 30).unwrap();
+    client.initialize("update-test").await.unwrap();
+    client.list_tools().await.unwrap();
+
+    let checked = extract_tool_content(
+        &client
+            .call_tool("update_rea", json!({ "check_only": true }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(checked["check_only"], true);
+    assert_eq!(checked["updated"], false);
+    assert_eq!(checked["update_available"], true);
+    assert_eq!(checked["previous_version"], "7.1.0");
+    assert_eq!(checked["target_version"], "7.2.0");
+
+    let invalid = client
+        .call_tool(
+            "update_rea",
+            json!({ "version": "7.1.0;id", "check_only": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid["result"]["isError"], true);
+    let err_sc = extract_tool_content(&invalid);
+    assert_eq!(err_sc["error"]["code"], "invalid_input");
 }

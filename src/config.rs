@@ -30,6 +30,7 @@ pub struct ServerConfig {
     pub upstream_mcp_url: Option<String>,
     pub upstream_rea_bin: Option<PathBuf>,
     pub upstream_port: u16,
+    pub npm_registry_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -54,6 +55,9 @@ impl Default for ServerConfig {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let upstream_rea_bin = std::env::var_os("UPSTREAM_REA_BIN").map(PathBuf::from);
+        let npm_registry_url = std::env::var("REA_NPM_REGISTRY_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
 
         Self {
             host: "127.0.0.1".to_string(),
@@ -75,6 +79,7 @@ impl Default for ServerConfig {
             upstream_mcp_url,
             upstream_rea_bin,
             upstream_port: 8766,
+            npm_registry_url,
         }
     }
 }
