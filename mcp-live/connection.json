@@ -1,7 +1,12 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "49068892093",
-  "updated": "2026-12-13T05:23:29Z"
+  "url": "https://explaining-deleted-transcripts-specifies.trycloudflare.com/mcp",
+  "health_url": "https://explaining-deleted-transcripts-specifies.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "49071361106",
+  "started_at": "2026-12-13T05:27:21Z",
+  "heartbeat_at": "2026-12-13T05:27:27Z",
+  "expires_at": "2026-12-13T10:52:21Z"
 }
