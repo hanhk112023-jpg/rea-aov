@@ -1,7 +1,7 @@
 pub mod protocol;
 
 use crate::binary::disasm::disassemble_procedure;
-use crate::binary::{hex_addr, LoadedBinary};
+use crate::binary::{hex_addr, parse_address, LoadedBinary};
 use crate::config::ServerConfig;
 use crate::error::ReaError;
 use crate::ghidra::protocol::{BridgeCallee, BridgeHello, BridgeRequest, BridgeResponse};
@@ -11,10 +11,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -42,12 +42,21 @@ pub struct GhidraDecompileOutput {
     pub callees: Vec<BridgeCallee>,
 }
 
+pub fn validate_decompile_entry(requested_va: u64, entry_point: &str, size: u64) -> bool {
+    let Ok(entry_va) = parse_address(entry_point) else {
+        return false;
+    };
+    entry_va == requested_va
+        || (entry_va <= requested_va && requested_va < entry_va.saturating_add(size.max(4)))
+}
+
 struct BridgeSession {
     sha256: String,
     project_dir: PathBuf,
-    child: Child,
+    child: Option<Child>,
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
+    dirty: bool,
 }
 
 impl BridgeSession {
@@ -56,6 +65,7 @@ impl BridgeSession {
             id: 0,
             cmd: "shutdown".to_string(),
             address: None,
+            max_size: None,
             timeout_sec: None,
             name_hint: None,
             symbol_hints: Vec::new(),
@@ -68,8 +78,10 @@ impl BridgeSession {
             })
             .await;
         }
-        let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
-        let _ = self.child.kill().await;
+        if let Some(mut child) = self.child {
+            let _ = timeout(Duration::from_secs(3), child.wait()).await;
+            let _ = child.kill().await;
+        }
     }
 }
 
@@ -78,8 +90,8 @@ pub struct GhidraManager {
     analyze_headless: Option<PathBuf>,
     java_available: bool,
     import_lock: Mutex<()>,
-    bridge: Mutex<Option<BridgeSession>>,
-    last_error: Mutex<Option<String>>,
+    bridge: Arc<Mutex<Option<BridgeSession>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     req_seq: AtomicU64,
 }
 
@@ -92,14 +104,28 @@ impl GhidraManager {
             analyze_headless,
             java_available,
             import_lock: Mutex::new(()),
-            bridge: Mutex::new(None),
-            last_error: Mutex::new(None),
+            bridge: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
             req_seq: AtomicU64::new(1),
         }
     }
 
     pub fn is_available(&self) -> bool {
         self.analyze_headless.is_some() && self.java_available && self.script_path().exists()
+    }
+
+    pub async fn attach_stream_for_test(&self, sha256: &str, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let (read_half, write_half) = stream.into_split();
+        let mut guard = self.bridge.lock().await;
+        *guard = Some(BridgeSession {
+            sha256: sha256.to_string(),
+            project_dir: PathBuf::from("/tmp/mock-ghidra"),
+            child: None,
+            reader: BufReader::new(read_half),
+            writer: write_half,
+            dirty: false,
+        });
     }
 
     fn script_path(&self) -> PathBuf {
@@ -235,6 +261,22 @@ impl GhidraManager {
     }
 
     async fn ensure_bridge_running(&self, bin: &LoadedBinary) -> Result<(), ReaError> {
+        {
+            let mut guard = self.bridge.lock().await;
+            if let Some(existing) = guard.as_mut() {
+                let alive = match existing.child.as_mut() {
+                    Some(ch) => matches!(ch.try_wait(), Ok(None)),
+                    None => true,
+                };
+                if existing.sha256 == bin.sha256 && alive && !existing.dirty {
+                    return Ok(());
+                }
+                if let Some(old) = guard.take() {
+                    old.shutdown().await;
+                }
+            }
+        }
+
         let headless = self.analyze_headless.as_ref().ok_or_else(|| {
             ReaError::GhidraUnavailable(
                 "GHIDRA_INSTALL_DIR / analyzeHeadless not found".to_string(),
@@ -252,11 +294,12 @@ impl GhidraManager {
 
         let mut guard = self.bridge.lock().await;
         if let Some(existing) = guard.as_mut() {
-            if existing.sha256 == bin.sha256 {
-                // Verify process hasn't exited
-                if let Ok(None) = existing.child.try_wait() {
-                    return Ok(());
-                }
+            let alive = match existing.child.as_mut() {
+                Some(ch) => matches!(ch.try_wait(), Ok(None)),
+                None => true,
+            };
+            if existing.sha256 == bin.sha256 && alive && !existing.dirty {
+                return Ok(());
             }
             if let Some(old) = guard.take() {
                 old.shutdown().await;
@@ -383,9 +426,10 @@ impl GhidraManager {
         *guard = Some(BridgeSession {
             sha256: bin.sha256.clone(),
             project_dir: proj_dir,
-            child,
+            child: Some(child),
             reader,
             writer: write_half,
+            dirty: false,
         });
         Ok(())
     }
@@ -400,18 +444,22 @@ impl GhidraManager {
         let effective_timeout = timeout_sec
             .unwrap_or(self.config.ghidra_timeout_sec)
             .clamp(5, 900);
+        let (_, bounded_sz) = bin.procedure_bounds(va, 65536);
+        let max_size = Some(bounded_sz as u64);
         let symbol_hints = collect_symbol_hints(bin, va);
 
-        // Ensure bridge is running first
         self.ensure_bridge_running(bin).await?;
 
         let res = self
-            .send_decompile(va, name_hint, effective_timeout, &symbol_hints)
+            .send_decompile(va, max_size, name_hint, effective_timeout, &symbol_hints)
             .await;
 
         match res {
             Ok(out) => Ok(out),
             Err(err) if matches!(err, ReaError::GhidraFailed(_) | ReaError::Timeout(_)) => {
+                if !self.is_available() {
+                    return Err(err);
+                }
                 warn!("Ghidra bridge error ({err}), resetting bridge and retrying once");
                 {
                     let mut guard = self.bridge.lock().await;
@@ -420,7 +468,7 @@ impl GhidraManager {
                     }
                 }
                 self.ensure_bridge_running(bin).await?;
-                self.send_decompile(va, name_hint, effective_timeout, &symbol_hints)
+                self.send_decompile(va, max_size, name_hint, effective_timeout, &symbol_hints)
                     .await
             }
             Err(err) => Err(err),
@@ -430,80 +478,188 @@ impl GhidraManager {
     async fn send_decompile(
         &self,
         va: u64,
+        max_size: Option<u64>,
         name_hint: Option<&str>,
         timeout_sec: u64,
         symbol_hints: &[String],
     ) -> Result<GhidraDecompileOutput, ReaError> {
-        let mut guard = self.bridge.lock().await;
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| ReaError::GhidraFailed("Ghidra bridge session missing".to_string()))?;
-
         let id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let req = BridgeRequest {
             id,
             cmd: "decompile".to_string(),
             address: Some(hex_addr(va)),
+            max_size,
             timeout_sec: Some(timeout_sec),
             name_hint: name_hint.map(ToString::to_string),
             symbol_hints: symbol_hints.to_vec(),
         };
         let payload = serde_json::to_string(&req)?;
 
-        let io_timeout = Duration::from_secs(timeout_sec + 30);
-        let resp_line = match timeout(io_timeout, async {
-            session.writer.write_all(payload.as_bytes()).await?;
-            session.writer.write_all(b"\n").await?;
-            session.writer.flush().await?;
-            let mut line = String::new();
-            let n = session.reader.read_line(&mut line).await?;
-            if n == 0 {
-                return Err(ReaError::GhidraFailed(
-                    "Ghidra bridge closed connection (EOF)".to_string(),
-                ));
+        let bridge_arc = Arc::clone(&self.bridge);
+        let last_err_arc = Arc::clone(&self.last_error);
+
+        // Execute socket write+read inside a spawned task so HTTP caller cancellation
+        // (e.g. Cloudflare 524) never abandons a half-read TCP frame or leaks stale bytes.
+        let handle = tokio::spawn(async move {
+            let mut guard = bridge_arc.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                if existing.dirty {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    return Err(ReaError::GhidraFailed(
+                        "Ghidra bridge was dirty from an interrupted request; reset required"
+                            .to_string(),
+                    ));
+                }
             }
-            Ok(line)
-        })
-        .await
-        {
-            Ok(Ok(line)) => line,
-            Ok(Err(e)) => {
+
+            let session = guard.as_mut().ok_or_else(|| {
+                ReaError::GhidraFailed("Ghidra bridge session missing".to_string())
+            })?;
+
+            session.dirty = true;
+            if let Err(e) = timeout(Duration::from_secs(10), async {
+                session.writer.write_all(payload.as_bytes()).await?;
+                session.writer.write_all(b"\n").await?;
+                session.writer.flush().await
+            })
+            .await
+            {
                 if let Some(old) = guard.take() {
                     old.shutdown().await;
                 }
-                *self.last_error.lock().await = Some(e.to_string());
-                return Err(e);
+                let msg = format!("Ghidra bridge write timed out: {e}");
+                *last_err_arc.lock().await = Some(msg.clone());
+                return Err(ReaError::GhidraFailed(msg));
             }
-            Err(_) => {
+
+            let deadline = Instant::now() + Duration::from_secs(timeout_sec + 30);
+            let matched_resp = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    let msg = format!("Ghidra decompile timed out after {}s", timeout_sec);
+                    *last_err_arc.lock().await = Some(msg.clone());
+                    return Err(ReaError::Timeout(msg));
+                }
+
+                let mut line = String::new();
+                let read_res = timeout(remaining, session.reader.read_line(&mut line)).await;
+                let n = match read_res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        if let Some(old) = guard.take() {
+                            old.shutdown().await;
+                        }
+                        let msg = format!("Ghidra bridge read failed: {e}");
+                        *last_err_arc.lock().await = Some(msg.clone());
+                        return Err(ReaError::GhidraFailed(msg));
+                    }
+                    Err(_) => {
+                        if let Some(old) = guard.take() {
+                            old.shutdown().await;
+                        }
+                        let msg = format!("Ghidra decompile timed out after {}s", timeout_sec);
+                        *last_err_arc.lock().await = Some(msg.clone());
+                        return Err(ReaError::Timeout(msg));
+                    }
+                };
+
+                if n == 0 {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    let msg = "Ghidra bridge closed connection (EOF)".to_string();
+                    *last_err_arc.lock().await = Some(msg.clone());
+                    return Err(ReaError::GhidraFailed(msg));
+                }
+
+                let resp: BridgeResponse = match serde_json::from_str(line.trim()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Some(old) = guard.take() {
+                            old.shutdown().await;
+                        }
+                        let msg = format!("invalid Ghidra bridge JSON response: {e}");
+                        *last_err_arc.lock().await = Some(msg.clone());
+                        return Err(ReaError::GhidraFailed(msg));
+                    }
+                };
+
+                if resp.id < id {
+                    warn!(
+                        "Discarding stale Ghidra response id={} (expected {}, addr={:?})",
+                        resp.id, id, resp.entry_point
+                    );
+                    continue;
+                }
+                if resp.id > id {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    let msg = format!("Ghidra protocol ID desync: expected {id}, got {}", resp.id);
+                    *last_err_arc.lock().await = Some(msg.clone());
+                    return Err(ReaError::GhidraFailed(msg));
+                }
+
+                session.dirty = false;
+                break resp;
+            };
+
+            if !matched_resp.ok {
+                let msg = matched_resp
+                    .error
+                    .unwrap_or_else(|| "unknown Ghidra decompile error".to_string());
+                *last_err_arc.lock().await = Some(msg.clone());
+                return Err(ReaError::GhidraFailed(msg));
+            }
+
+            if let Some(ref req_addr) = matched_resp.requested_address {
+                if parse_address(req_addr).ok() != Some(va) {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    let msg = format!(
+                        "Ghidra requested_address mismatch: expected 0x{va:x}, got {req_addr}"
+                    );
+                    *last_err_arc.lock().await = Some(msg.clone());
+                    return Err(ReaError::GhidraFailed(msg));
+                }
+            }
+
+            let entry_str = matched_resp
+                .entry_point
+                .clone()
+                .unwrap_or_else(|| hex_addr(va));
+            let body_size = matched_resp.size.unwrap_or(0);
+            if !validate_decompile_entry(va, &entry_str, body_size) {
                 if let Some(old) = guard.take() {
                     old.shutdown().await;
                 }
-                let msg = format!("Ghidra decompile timed out after {}s", timeout_sec);
-                *self.last_error.lock().await = Some(msg.clone());
-                return Err(ReaError::Timeout(msg));
+                let msg = format!(
+                    "Ghidra address mismatch: requested 0x{va:x}, got entry {entry_str} (size={body_size})"
+                );
+                *last_err_arc.lock().await = Some(msg.clone());
+                return Err(ReaError::GhidraFailed(msg));
             }
-        };
 
-        let resp: BridgeResponse = serde_json::from_str(resp_line.trim()).map_err(|e| {
-            ReaError::GhidraFailed(format!("invalid Ghidra bridge JSON response: {e}"))
-        })?;
-        if !resp.ok {
-            let msg = resp
-                .error
-                .unwrap_or_else(|| "unknown Ghidra decompile error".to_string());
-            *self.last_error.lock().await = Some(msg.clone());
-            return Err(ReaError::GhidraFailed(msg));
-        }
+            *last_err_arc.lock().await = None;
+            Ok(GhidraDecompileOutput {
+                name: matched_resp.name.unwrap_or_else(|| format!("sub_{va:x}")),
+                entry_point: entry_str,
+                signature: matched_resp.signature.unwrap_or_default(),
+                size: body_size,
+                c_code: matched_resp.c_code.unwrap_or_default(),
+                callees: matched_resp.callees,
+            })
+        });
 
-        *self.last_error.lock().await = None;
-        Ok(GhidraDecompileOutput {
-            name: resp.name.unwrap_or_else(|| format!("sub_{va:x}")),
-            entry_point: resp.entry_point.unwrap_or_else(|| hex_addr(va)),
-            signature: resp.signature.unwrap_or_default(),
-            size: resp.size.unwrap_or(0),
-            c_code: resp.c_code.unwrap_or_default(),
-            callees: resp.callees,
-        })
+        handle
+            .await
+            .map_err(|e| ReaError::Internal(format!("Ghidra bridge task panicked: {e}")))?
     }
 }
 

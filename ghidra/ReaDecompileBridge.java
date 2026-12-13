@@ -9,6 +9,7 @@ import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.util.headless.HeadlessScript;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
@@ -132,7 +133,8 @@ public class ReaDecompileBridge extends HeadlessScript {
 
     private String handleDecompile(long id, Map<String, Object> req, DecompInterface decomp) {
         String addrStr = asString(req.get("address"), "");
-        int timeoutSec = (int) Math.max(5L, Math.min(900L, asLong(req.get("timeout_sec"), 120L)));
+        int timeoutSec = (int) Math.max(5L, Math.min(900L, asLong(req.get("timeout_sec"), 75L)));
+        long maxSize = asLong(req.get("max_size"), 0L);
         String nameHint = asString(req.get("name_hint"), "");
         List<String> symbolHints = asStringList(req.get("symbol_hints"));
 
@@ -143,8 +145,12 @@ public class ReaDecompileBridge extends HeadlessScript {
         try {
             Address addr = resolveAddress(addrStr);
             if (addr == null) {
-                return "{\"id\":" + id + ",\"ok\":false,\"error\":" + jsonStr("address not in memory: " + addrStr) + "}";
+                return "{\"id\":" + id + ",\"ok\":false,\"requested_address\":" + jsonStr(addrStr)
+                    + ",\"error\":" + jsonStr("address not in memory: " + addrStr) + "}";
             }
+
+            long boundBytes = maxSize > 0L ? Math.max(4L, Math.min(65536L, maxSize)) : 16384L;
+            AddressSet restricted = buildBoundedRange(addr, boundBytes);
 
             int tx = currentProgram.startTransaction("rea-decompile");
             boolean commit = false;
@@ -154,7 +160,7 @@ public class ReaDecompileBridge extends HeadlessScript {
                 Function func = getFunctionAt(addr);
                 if (func == null) {
                     if (getInstructionAt(addr) == null) {
-                        DisassembleCommand disCmd = new DisassembleCommand(addr, null, true);
+                        DisassembleCommand disCmd = new DisassembleCommand(addr, restricted, true);
                         disCmd.applyTo(currentProgram, monitor);
                     }
                     String cleanName = sanitizeName(nameHint);
@@ -170,13 +176,21 @@ public class ReaDecompileBridge extends HeadlessScript {
                 commit = true;
 
                 if (func == null) {
-                    return "{\"id\":" + id + ",\"ok\":false,\"error\":" + jsonStr("could not create or find function at " + addrStr) + "}";
+                    return "{\"id\":" + id + ",\"ok\":false,\"requested_address\":" + jsonStr(addrStr)
+                        + ",\"error\":" + jsonStr("could not create or find function at " + addrStr) + "}";
+                }
+
+                if (func.getBody() != null && !func.getBody().contains(addr) && !func.getEntryPoint().equals(addr)) {
+                    return "{\"id\":" + id + ",\"ok\":false,\"requested_address\":" + jsonStr(addrStr)
+                        + ",\"error\":" + jsonStr("function body at 0x" + func.getEntryPoint().toString()
+                        + " does not contain requested address " + addrStr) + "}";
                 }
 
                 DecompileResults res = decomp.decompileFunction(func, timeoutSec, monitor);
                 if (res == null || !res.decompileCompleted()) {
                     String errMsg = res != null ? res.getErrorMessage() : decomp.getLastMessage();
-                    return "{\"id\":" + id + ",\"ok\":false,\"error\":" + jsonStr("decompile failed: " + errMsg) + "}";
+                    return "{\"id\":" + id + ",\"ok\":false,\"requested_address\":" + jsonStr(addrStr)
+                        + ",\"error\":" + jsonStr("decompile failed: " + errMsg) + "}";
                 }
 
                 String cCode = res.getDecompiledFunction() != null
@@ -199,6 +213,7 @@ public class ReaDecompileBridge extends HeadlessScript {
                 long bodySize = func.getBody() != null ? func.getBody().getNumAddresses() : 0L;
                 return "{\"id\":" + id
                     + ",\"ok\":true"
+                    + ",\"requested_address\":" + jsonStr(addrStr)
                     + ",\"name\":" + jsonStr(func.getName())
                     + ",\"entry_point\":" + jsonStr("0x" + func.getEntryPoint().toString())
                     + ",\"signature\":" + jsonStr(sig != null ? sig : "")
@@ -210,8 +225,37 @@ public class ReaDecompileBridge extends HeadlessScript {
                 currentProgram.endTransaction(tx, commit);
             }
         } catch (Exception e) {
-            return "{\"id\":" + id + ",\"ok\":false,\"error\":" + jsonStr(e.getClass().getSimpleName() + ": " + e.getMessage()) + "}";
+            return "{\"id\":" + id + ",\"ok\":false,\"requested_address\":" + jsonStr(addrStr)
+                + ",\"error\":" + jsonStr(e.getClass().getSimpleName() + ": " + e.getMessage()) + "}";
         }
+    }
+
+    private AddressSet buildBoundedRange(Address start, long boundBytes) {
+        Address endAddr = start;
+        try {
+            endAddr = start.add(boundBytes - 1L);
+            if (endAddr.compareTo(start) < 0) {
+                endAddr = start;
+            }
+        } catch (Throwable ignored) {
+            endAddr = start;
+        }
+        try {
+            var block = currentProgram.getMemory().getBlock(start);
+            if (block != null) {
+                Address blkEnd = block.getEnd();
+                if (blkEnd != null && (endAddr.compareTo(blkEnd) > 0 || endAddr.equals(start))) {
+                    if (endAddr.compareTo(blkEnd) > 0) {
+                        endAddr = blkEnd;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (endAddr.compareTo(start) < 0) {
+            endAddr = start;
+        }
+        return new AddressSet(start, endAddr);
     }
 
     private Address resolveAddress(String addrStr) {

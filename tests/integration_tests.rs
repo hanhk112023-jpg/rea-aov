@@ -553,3 +553,205 @@ async fn test_upload_and_upstream_gateway_multiplexer() {
         "open_binary"
     );
 }
+
+#[tokio::test]
+async fn test_ghidra_bridge_desync_and_cancel_safety() {
+    use rea_mcp::ghidra::GhidraManager;
+    use tokio::net::TcpStream;
+
+    let bin = Arc::new(LoadedBinary::open(&awss3_path()).expect("load AWSS3"));
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp, None, Some(awss3_path()));
+    let mgr = Arc::new(GhidraManager::new(cfg));
+
+    // Mock bridge server:
+    // - id=1 (0x10ec0): delays 300ms while caller drops/cancels at 50ms, then writes id=1 response
+    // - id=2 (0xdc4c): returns genuine 0xdc4c response (plus tests protocol alignment!)
+    // - id=3 (0xdc4c): deliberately returns mismatched entry_point 0x10ec0 -> must be rejected!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut lines = BufReader::new(r).lines();
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let cmd = req["cmd"].as_str().unwrap_or("");
+            if cmd == "shutdown" {
+                break;
+            }
+            let req_addr = req["address"].as_str().unwrap_or("0x0").to_string();
+            if id == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let resp = json!({
+                    "id": 1,
+                    "ok": true,
+                    "requested_address": req_addr,
+                    "name": "_YONG38Overlay_present_info_",
+                    "entry_point": "0x10ec0",
+                    "signature": "void _YONG38Overlay_present_info_(void);",
+                    "size": 168,
+                    "c_code": "void _YONG38Overlay_present_info_(void) {}",
+                    "callees": []
+                });
+                w.write_all(resp.to_string().as_bytes()).await.unwrap();
+                w.write_all(b"\n").await.unwrap();
+                w.flush().await.unwrap();
+            } else if id == 2 {
+                // Verify max_size was passed from procedure_bounds
+                assert!(req["max_size"].as_u64().unwrap_or(0) > 0);
+                let resp = json!({
+                    "id": 2,
+                    "ok": true,
+                    "requested_address": req_addr,
+                    "name": "_YONG38_refresh_",
+                    "entry_point": "0xdc4c",
+                    "signature": "void _YONG38_refresh_(void);",
+                    "size": 804,
+                    "c_code": "void _YONG38_refresh_(void) {}",
+                    "callees": []
+                });
+                w.write_all(resp.to_string().as_bytes()).await.unwrap();
+                w.write_all(b"\n").await.unwrap();
+                w.flush().await.unwrap();
+            } else if id == 3 {
+                // Mismatched entry_point (0x10ec0 returned for 0xdc4c)
+                let resp = json!({
+                    "id": 3,
+                    "ok": true,
+                    "requested_address": "0xdc4c",
+                    "name": "_YONG38Overlay_present_info_",
+                    "entry_point": "0x10ec0",
+                    "signature": "void _YONG38Overlay_present_info_(void);",
+                    "size": 168,
+                    "c_code": "void _YONG38Overlay_present_info_(void) {}",
+                    "callees": []
+                });
+                w.write_all(resp.to_string().as_bytes()).await.unwrap();
+                w.write_all(b"\n").await.unwrap();
+                w.flush().await.unwrap();
+            }
+        }
+    });
+
+    let client_stream = TcpStream::connect(addr).await.unwrap();
+    mgr.attach_stream_for_test(&bin.sha256, client_stream).await;
+
+    // 1. Simulate HTTP 524 drop: cancel first request after 50ms
+    let mgr_c = Arc::clone(&mgr);
+    let bin_c = Arc::clone(&bin);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        mgr_c.decompile_function(
+            &bin_c,
+            0x10ec0,
+            Some("+[YONG38Overlay _present:info:]"),
+            Some(15),
+        ),
+    )
+    .await;
+    assert!(cancelled.is_err(), "expected caller timeout/cancel");
+
+    // 2. Next request (0xdc4c) MUST wait safely and return 0xdc4c (NOT 0x10ec0!)
+    let out2 = mgr
+        .decompile_function(&bin, 0xdc4c, Some("-[YONG38 refresh:]"), Some(15))
+        .await
+        .expect("0xdc4c decompile must succeed with matching entry");
+    assert_eq!(out2.entry_point, "0xdc4c");
+    assert_eq!(out2.name, "_YONG38_refresh_");
+
+    // 3. Mismatched entry_point (id=3) MUST be rejected with GhidraFailed
+    let err3 = mgr
+        .decompile_function(&bin, 0xdc4c, Some("-[YONG38 refresh:]"), Some(15))
+        .await
+        .expect_err("mismatched entry_point must be rejected");
+    assert!(
+        err3.to_string().contains("mismatch"),
+        "unexpected error: {err3}"
+    );
+
+    mgr.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn test_cache_rejects_poisoned_entry() {
+    use rea_mcp::mcp::tools::decompile_procedure_with_policy;
+    use tokio::net::TcpStream;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state = Arc::new(McpServerState::new(test_config(&tmp, None, Some(awss3_path()))).unwrap());
+    let bin = state.default_loaded_binary().unwrap();
+
+    // Pre-seed a poisoned cache entry at 0xdc4c whose entry_point points to 0x10ec0
+    let poisoned = json!({
+        "procedure": "-[YONG38 refresh:]",
+        "address": "0xdc4c",
+        "backend": "ghidra_12.2",
+        "detail": "complete",
+        "cached": false,
+        "ghidra_name": "_YONG38Overlay_present_info_",
+        "entry_point": "0x10ec0",
+        "size": 168,
+        "pseudocode": "void _YONG38Overlay_present_info_(void) {}"
+    });
+    state
+        .cache
+        .put(&bin.sha256, "pseudo_v2", "ghidra_dc4c_complete", &poisoned);
+
+    // Attach mock bridge returning the genuine 0xdc4c decompile
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if req["cmd"].as_str() == Some("shutdown") {
+                break;
+            }
+            let id = req["id"].as_u64().unwrap();
+            let resp = json!({
+                "id": id,
+                "ok": true,
+                "requested_address": "0xdc4c",
+                "name": "_YONG38_refresh_",
+                "entry_point": "0xdc4c",
+                "signature": "void _YONG38_refresh_(void);",
+                "size": 804,
+                "c_code": "void _YONG38_refresh_(void) { /* real */ }",
+                "callees": []
+            });
+            w.write_all(resp.to_string().as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+        }
+    });
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    state
+        .ghidra
+        .attach_stream_for_test(&bin.sha256, stream)
+        .await;
+
+    let res = decompile_procedure_with_policy(
+        &state,
+        &bin,
+        "-[YONG38 refresh:]",
+        0xdc4c,
+        "complete",
+        "ghidra",
+        Some(15),
+    )
+    .await
+    .expect("should bypass poisoned cache and return genuine 0xdc4c");
+
+    assert_eq!(res["entry_point"], "0xdc4c");
+    assert_eq!(res["ghidra_name"], "_YONG38_refresh_");
+    assert_eq!(res["cached"], false);
+    state.ghidra.shutdown().await;
+}

@@ -7,6 +7,8 @@ pub struct BridgeRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_sec: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
@@ -36,6 +38,8 @@ pub struct BridgeResponse {
     pub ok: bool,
     #[serde(default)]
     pub pong: bool,
+    #[serde(default)]
+    pub requested_address: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]

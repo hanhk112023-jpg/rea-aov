@@ -2,6 +2,7 @@ use crate::binary::disasm::{disassemble_procedure, generate_native_pseudocode};
 use crate::binary::xrefs::find_xrefs_to;
 use crate::binary::{hex_addr, parse_address, LoadedBinary};
 use crate::error::ReaError;
+use crate::ghidra::validate_decompile_entry;
 use crate::mcp::types::McpToolSpec;
 use crate::mcp::McpServerState;
 use base64::Engine;
@@ -1085,6 +1086,26 @@ async fn dispatch_tool_inner(
     }
 }
 
+fn is_valid_cached_pseudo(cached: &Value, expected_va: u64, require_ghidra_entry: bool) -> bool {
+    let addr_ok = cached
+        .get("address")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_address(s).ok())
+        == Some(expected_va);
+    if !addr_ok {
+        return false;
+    }
+    if require_ghidra_entry {
+        let ep = match cached.get("entry_point").and_then(|v| v.as_str()) {
+            Some(s) => s,
+            None => return false,
+        };
+        let sz = cached.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        return validate_decompile_entry(expected_va, ep, sz);
+    }
+    true
+}
+
 pub async fn decompile_procedure_with_policy(
     state: &McpServerState,
     bin: &Arc<LoadedBinary>,
@@ -1099,12 +1120,14 @@ pub async fn decompile_procedure_with_policy(
 
     match provider {
         "native" => {
-            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo", &native_cache_key) {
-                let mut v = cached;
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("cached".to_string(), Value::Bool(true));
+            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo_v2", &native_cache_key) {
+                if is_valid_cached_pseudo(&cached, va, false) {
+                    let mut v = cached;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("cached".to_string(), Value::Bool(true));
+                    }
+                    return Ok(v);
                 }
-                return Ok(v);
             }
             let dis = disassemble_procedure(bin, proc_name, va, 16384, 1500)?;
             let code = generate_native_pseudocode(&dis, detail);
@@ -1121,22 +1144,30 @@ pub async fn decompile_procedure_with_policy(
             });
             state
                 .cache
-                .put(&bin.sha256, "pseudo", &native_cache_key, &payload);
+                .put(&bin.sha256, "pseudo_v2", &native_cache_key, &payload);
             Ok(payload)
         }
 
         "ghidra" => {
-            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo", &ghidra_cache_key) {
-                let mut v = cached;
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("cached".to_string(), Value::Bool(true));
+            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo_v2", &ghidra_cache_key) {
+                if is_valid_cached_pseudo(&cached, va, true) {
+                    let mut v = cached;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("cached".to_string(), Value::Bool(true));
+                    }
+                    return Ok(v);
                 }
-                return Ok(v);
             }
             let out = state
                 .ghidra
                 .decompile_function(bin, va, Some(proc_name), timeout_sec)
                 .await?;
+            if !validate_decompile_entry(va, &out.entry_point, out.size) {
+                return Err(ReaError::GhidraFailed(format!(
+                    "refusing mismatched Ghidra output: requested 0x{va:x}, got entry {}",
+                    out.entry_point
+                )));
+            }
             let payload = json!({
                 "procedure": proc_name,
                 "address": hex_addr(va),
@@ -1152,18 +1183,20 @@ pub async fn decompile_procedure_with_policy(
             });
             state
                 .cache
-                .put(&bin.sha256, "pseudo", &ghidra_cache_key, &payload);
+                .put(&bin.sha256, "pseudo_v2", &ghidra_cache_key, &payload);
             Ok(payload)
         }
 
         _ => {
             // "auto"
-            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo", &ghidra_cache_key) {
-                let mut v = cached;
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("cached".to_string(), Value::Bool(true));
+            if let Some(cached) = state.cache.get(&bin.sha256, "pseudo_v2", &ghidra_cache_key) {
+                if is_valid_cached_pseudo(&cached, va, true) {
+                    let mut v = cached;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("cached".to_string(), Value::Bool(true));
+                    }
+                    return Ok(v);
                 }
-                return Ok(v);
             }
             let mut ghidra_err: Option<String> = None;
             if state.ghidra.is_available() {
@@ -1173,23 +1206,29 @@ pub async fn decompile_procedure_with_policy(
                     .await
                 {
                     Ok(out) => {
-                        let payload = json!({
-                            "procedure": proc_name,
-                            "address": hex_addr(va),
-                            "backend": "ghidra_12.2",
-                            "detail": detail,
-                            "cached": false,
-                            "ghidra_name": out.name,
-                            "entry_point": out.entry_point,
-                            "signature": out.signature,
-                            "size": out.size,
-                            "pseudocode": out.c_code,
-                            "callees": out.callees
-                        });
-                        state
-                            .cache
-                            .put(&bin.sha256, "pseudo", &ghidra_cache_key, &payload);
-                        return Ok(payload);
+                        if validate_decompile_entry(va, &out.entry_point, out.size) {
+                            let payload = json!({
+                                "procedure": proc_name,
+                                "address": hex_addr(va),
+                                "backend": "ghidra_12.2",
+                                "detail": detail,
+                                "cached": false,
+                                "ghidra_name": out.name,
+                                "entry_point": out.entry_point,
+                                "signature": out.signature,
+                                "size": out.size,
+                                "pseudocode": out.c_code,
+                                "callees": out.callees
+                            });
+                            state
+                                .cache
+                                .put(&bin.sha256, "pseudo_v2", &ghidra_cache_key, &payload);
+                            return Ok(payload);
+                        }
+                        ghidra_err = Some(format!(
+                            "rejected mismatched Ghidra entry {} for 0x{va:x}",
+                            out.entry_point
+                        ));
                     }
                     Err(e) => {
                         ghidra_err = Some(e.to_string());

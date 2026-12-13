@@ -59,7 +59,7 @@ pub enum Commands {
         ghidra_maxmem: String,
         #[arg(long, env = "REA_GHIDRA_SCRIPT_DIR")]
         ghidra_script_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 75)]
         ghidra_timeout_sec: u64,
         #[arg(long, default_value_t = 180)]
         ghidra_startup_timeout_sec: u64,
@@ -128,7 +128,7 @@ pub enum Commands {
         ghidra_maxmem: String,
         #[arg(long, env = "REA_GHIDRA_SCRIPT_DIR")]
         ghidra_script_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 75)]
         timeout_sec: u64,
         #[arg(long, default_value_t = false)]
         json: bool,

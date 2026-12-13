@@ -69,7 +69,7 @@ impl Default for ServerConfig {
             ghidra_dir,
             ghidra_maxmem,
             ghidra_script_dir,
-            ghidra_timeout_sec: 120,
+            ghidra_timeout_sec: 75,
             ghidra_startup_timeout_sec: 180,
             preload_ghidra: false,
             upstream_mcp_url,
