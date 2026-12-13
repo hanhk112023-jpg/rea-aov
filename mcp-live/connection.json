@@ -1,6 +1,6 @@
 {
-  "url": "https://periods-burn-tubes-kruger.trycloudflare.com/mcp",
-  "health_url": "https://periods-burn-tubes-kruger.trycloudflare.com/health",
+  "url": "https://sympathy-retail-natural-marker.trycloudflare.com/mcp",
+  "health_url": "https://sympathy-retail-natural-marker.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -10,6 +10,6 @@
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
   "started_at": "2026-12-13T05:42:41Z",
-  "heartbeat_at": "2026-12-13T08:17:24Z",
+  "heartbeat_at": "2026-12-13T08:22:56Z",
   "expires_at": "2026-12-13T11:07:41Z"
 }
