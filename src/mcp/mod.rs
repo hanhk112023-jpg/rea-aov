@@ -1,0 +1,323 @@
+pub mod http;
+pub mod stdio;
+pub mod tools;
+pub mod types;
+
+use crate::binary::{BinaryRegistry, LoadedBinary};
+use crate::cache::AnalysisCache;
+use crate::config::ServerConfig;
+use crate::error::ReaError;
+use crate::ghidra::GhidraManager;
+use crate::mcp::types::{JsonRpcRequest, JsonRpcResponse};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct McpSession {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: DateTime<Utc>,
+    pub active_binary: Option<Arc<LoadedBinary>>,
+    pub client_name: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ServerMetrics {
+    pub started_at: DateTime<Utc>,
+    pub requests_total: AtomicU64,
+    pub tool_calls_total: AtomicU64,
+    pub errors_total: AtomicU64,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self {
+            started_at: Utc::now(),
+            requests_total: AtomicU64::new(0),
+            tool_calls_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct McpServerState {
+    pub config: ServerConfig,
+    pub allowed_root_canon: PathBuf,
+    pub default_binary_canon: Option<PathBuf>,
+    pub sessions: DashMap<String, McpSession>,
+    pub binaries: BinaryRegistry,
+    pub cache: Arc<AnalysisCache>,
+    pub ghidra: Arc<GhidraManager>,
+    pub metrics: Arc<ServerMetrics>,
+}
+
+impl McpServerState {
+    pub fn new(config: ServerConfig) -> Result<Self, ReaError> {
+        let allowed_root_canon = std::fs::canonicalize(&config.allowed_root)
+            .unwrap_or_else(|_| config.allowed_root.clone());
+        let default_binary_canon = config
+            .default_binary
+            .as_ref()
+            .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.clone())));
+
+        let cache = Arc::new(AnalysisCache::new(&config.cache_dir));
+        let ghidra = Arc::new(GhidraManager::new(config.clone()));
+        let binaries = BinaryRegistry::new();
+
+        if let Some(ref bin_path) = default_binary_canon {
+            if bin_path.exists() {
+                binaries.open(bin_path)?;
+            }
+        }
+
+        Ok(Self {
+            config,
+            allowed_root_canon,
+            default_binary_canon,
+            sessions: DashMap::new(),
+            binaries,
+            cache,
+            ghidra,
+            metrics: Arc::new(ServerMetrics::default()),
+        })
+    }
+
+    pub fn default_loaded_binary(&self) -> Option<Arc<LoadedBinary>> {
+        self.default_binary_canon
+            .as_ref()
+            .and_then(|p| self.binaries.get(p))
+    }
+
+    pub fn create_session(
+        &self,
+        id_override: Option<String>,
+        client_name: Option<String>,
+    ) -> String {
+        let id = id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now();
+        let active_binary = self.default_loaded_binary();
+        self.sessions.insert(
+            id.clone(),
+            McpSession {
+                id: id.clone(),
+                created_at: now,
+                last_used_at: now,
+                active_binary,
+                client_name,
+            },
+        );
+        id
+    }
+
+    pub fn get_or_ensure_session(&self, session_id: Option<&str>) -> Result<String, ReaError> {
+        if let Some(id) = session_id {
+            if let Some(mut sess) = self.sessions.get_mut(id) {
+                sess.last_used_at = Utc::now();
+                return Ok(id.to_string());
+            }
+            if self.config.allow_stateless_fallback {
+                return Ok(self.create_session(
+                    Some(id.to_string()),
+                    Some("stateless-recovered".to_string()),
+                ));
+            }
+            return Err(ReaError::SessionNotFound(format!(
+                "Session not found: {id}"
+            )));
+        }
+        if self.config.allow_stateless_fallback {
+            return Ok(self.create_session(None, Some("stateless".to_string())));
+        }
+        Err(ReaError::SessionNotFound(
+            "Missing Mcp-Session-Id header".to_string(),
+        ))
+    }
+
+    pub fn resolve_allowed_path(&self, raw: &str) -> Result<PathBuf, ReaError> {
+        let p = Path::new(raw);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.allowed_root_canon.join(p)
+        };
+        let canon = std::fs::canonicalize(&candidate)
+            .map_err(|e| ReaError::NotFound(format!("{}: {e}", candidate.display())))?;
+
+        let allowed = canon.starts_with(&self.allowed_root_canon)
+            || self
+                .default_binary_canon
+                .as_ref()
+                .is_some_and(|d| canon == *d);
+        if !allowed {
+            return Err(ReaError::SecurityViolation(format!(
+                "path '{}' is outside allowed workspace root '{}'",
+                canon.display(),
+                self.allowed_root_canon.display()
+            )));
+        }
+        Ok(canon)
+    }
+
+    pub fn session_binary(&self, session_id: &str) -> Result<Arc<LoadedBinary>, ReaError> {
+        if let Some(sess) = self.sessions.get(session_id) {
+            if let Some(ref b) = sess.active_binary {
+                return Ok(Arc::clone(b));
+            }
+        }
+        if let Some(def) = self.default_loaded_binary() {
+            return Ok(def);
+        }
+        Err(ReaError::InvalidInput(
+            "no binary open in session; call open_binary first".to_string(),
+        ))
+    }
+
+    pub async fn handle_rpc(
+        &self,
+        session_id: Option<&str>,
+        req: JsonRpcRequest,
+    ) -> Result<(String, Option<JsonRpcResponse>), ReaError> {
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        if req.jsonrpc != "2.0" {
+            return Ok((
+                session_id.unwrap_or("").to_string(),
+                Some(JsonRpcResponse::err(
+                    req.id,
+                    -32600,
+                    "Invalid Request: jsonrpc must be '2.0'",
+                    None,
+                )),
+            ));
+        }
+
+        let is_notification = req.id.is_none() || req.method.starts_with("notifications/");
+
+        match req.method.as_str() {
+            "initialize" => {
+                let requested_proto = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2025-03-26");
+                let client_name = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("clientInfo"))
+                    .and_then(|c| c.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(ToString::to_string);
+
+                let sid = self.create_session(session_id.map(ToString::to_string), client_name);
+                let proto = match requested_proto {
+                    "2024-11-05" | "2025-03-26" | "2025-06-18" => requested_proto,
+                    _ => "2025-03-26",
+                };
+                let result = json!({
+                    "protocolVersion": proto,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "rea-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Rust REA MCP server for static Mach-O/ELF/PE analysis, Objective-C recovery, ARM64 xrefs, Capstone disassembly, and persistent Ghidra 12.2 decompilation."
+                });
+                Ok((sid, Some(JsonRpcResponse::ok(req.id, result))))
+            }
+            "notifications/initialized" | "notifications/cancelled" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                Ok((sid, None))
+            }
+            "ping" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                Ok((sid, Some(JsonRpcResponse::ok(req.id, json!({})))))
+            }
+            "tools/list" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                let tools = tools::tool_catalog();
+                Ok((
+                    sid,
+                    Some(JsonRpcResponse::ok(req.id, json!({ "tools": tools }))),
+                ))
+            }
+            "tools/call" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                self.metrics
+                    .tool_calls_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let params = req.params.unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+
+                if name.is_empty() {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Ok((
+                        sid,
+                        Some(JsonRpcResponse::err(
+                            req.id,
+                            -32602,
+                            "Missing tool name in params.name",
+                            None,
+                        )),
+                    ));
+                }
+
+                let result = tools::dispatch_tool(self, &sid, name, arguments).await;
+                let mcp_payload = match result {
+                    Ok(val) => {
+                        let text =
+                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": val,
+                            "isError": false
+                        })
+                    }
+                    Err(err) => {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        let err_val = err.to_mcp_error_value();
+                        let text = serde_json::to_string_pretty(&err_val)
+                            .unwrap_or_else(|_| err_val.to_string());
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": err_val,
+                            "isError": true
+                        })
+                    }
+                };
+                if is_notification {
+                    Ok((sid, None))
+                } else {
+                    Ok((sid, Some(JsonRpcResponse::ok(req.id, mcp_payload))))
+                }
+            }
+            other => {
+                let sid = self.get_or_ensure_session(session_id).unwrap_or_default();
+                if is_notification {
+                    Ok((sid, None))
+                } else {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    Ok((
+                        sid,
+                        Some(JsonRpcResponse::err(
+                            req.id,
+                            -32601,
+                            format!("Method not found: {other}"),
+                            None,
+                        )),
+                    ))
+                }
+            }
+        }
+    }
+}

@@ -1,154 +1,583 @@
-# Run REA as a real MCP server over streamable HTTP on a GitHub Actions runner,
-# exposed through a cloudflared quick tunnel so an external MCP client drives one
-# long-lived Ghidra session interactively.
-#
-# The tunnel URL is published live by committing mcp-live/connection.json to the
-# `mcp-live` branch, so a client can poll raw.githubusercontent without waiting
-# for job logs (logs are only readable after the job finishes).
-name: REA MCP HTTP
+name: REA MCP 24/7
 
 on:
   workflow_dispatch:
     inputs:
-      keepalive_minutes:
-        description: "Minutes to keep the MCP server + tunnel alive"
+      action:
+        description: "start or stop the 24/7 rolling MCP server"
         required: false
-        default: "45"
+        default: "start"
+        type: choice
+        options:
+          - start
+          - stop
+      run_minutes:
+        description: "Minutes per shift before handoff (max 340)"
+        required: false
+        default: "325"
+      handoff_lead_minutes:
+        description: "Minutes before deadline to trigger successor shift"
+        required: false
+        default: "10"
+      enable_ghidra:
+        description: "Enable persistent Ghidra 12.2 decompiler bridge"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      default_binary:
+        description: "Default binary relative to repo root"
+        required: false
+        default: "bin/AWSS3"
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
-  mcp:
+  watchdog:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    outputs:
+      should_start: ${{ steps.check.outputs.should_start }}
+      enable_ghidra: ${{ steps.check.outputs.enable_ghidra }}
+      run_minutes: ${{ steps.check.outputs.run_minutes }}
+      handoff_lead_minutes: ${{ steps.check.outputs.handoff_lead_minutes }}
+      default_binary: ${{ steps.check.outputs.default_binary }}
+    steps:
+      - name: Evaluate 24/7 watchdog & active shifts
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          MCP_ENABLED: ${{ vars.MCP_247_ENABLED }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_RUN_MINUTES: ${{ inputs.run_minutes }}
+          INPUT_HANDOFF_LEAD: ${{ inputs.handoff_lead_minutes }}
+          INPUT_ENABLE_GHIDRA: ${{ inputs.enable_ghidra }}
+          INPUT_DEFAULT_BINARY: ${{ inputs.default_binary }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          RUN_MINS="${INPUT_RUN_MINUTES:-325}"
+          HANDOFF_MINS="${INPUT_HANDOFF_LEAD:-10}"
+          EN_GHIDRA="${INPUT_ENABLE_GHIDRA:-true}"
+          DEF_BIN="${INPUT_DEFAULT_BINARY:-bin/AWSS3}"
+
+          echo "enable_ghidra=$EN_GHIDRA" >> "$GITHUB_OUTPUT"
+          echo "run_minutes=$RUN_MINS" >> "$GITHUB_OUTPUT"
+          echo "handoff_lead_minutes=$HANDOFF_MINS" >> "$GITHUB_OUTPUT"
+          echo "default_binary=$DEF_BIN" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "schedule" ] && [ "${MCP_ENABLED:-true}" = "false" ]; then
+            echo "MCP_247_ENABLED=false -> skipping scheduled run"
+            echo "should_start=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ACTIVE_IDS=$(curl -sf \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/rea-mcp.yml/runs?status=in_progress&per_page=20" \
+            | jq -r --arg self "$GITHUB_RUN_ID" '.workflow_runs[]? | select((.id | tostring) != $self) | .id' || true)
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_ACTION:-start}" = "stop" ]; then
+            echo "Stop requested -> cancelling active shifts"
+            for rid in $ACTIVE_IDS; do
+              curl -sf -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${REPO}/actions/runs/${rid}/cancel" || true
+              echo "Cancelled run $rid"
+            done
+            echo "should_start=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ACTIVE_COUNT=$(printf '%s\n' "$ACTIVE_IDS" | sed '/^$/d' | wc -l)
+          echo "Other active rea-mcp runs: $ACTIVE_COUNT"
+
+          if [ "$ACTIVE_COUNT" -ge 2 ]; then
+            echo "Handoff already active (2+ runs) -> skip"
+            echo "should_start=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$ACTIVE_COUNT" -eq 1 ]; then
+            CONN_RAW=$(curl -sf \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${REPO}/contents/mcp-live/connection.json?ref=mcp-live" || true)
+
+            NOW_EPOCH=$(date -u +%s)
+            EXP_EPOCH=0
+            HB_EPOCH=0
+            READY="false"
+            if [ -n "$CONN_RAW" ]; then
+              READY=$(echo "$CONN_RAW" | jq -r '.ready // false' 2>/dev/null || echo "false")
+              EXP_STR=$(echo "$CONN_RAW" | jq -r '.expires_at // empty' 2>/dev/null || true)
+              HB_STR=$(echo "$CONN_RAW" | jq -r '.heartbeat_at // empty' 2>/dev/null || true)
+              [ -n "$EXP_STR" ] && EXP_EPOCH=$(date -u -d "$EXP_STR" +%s 2>/dev/null || echo 0)
+              [ -n "$HB_STR" ] && HB_EPOCH=$(date -u -d "$HB_STR" +%s 2>/dev/null || echo 0)
+            fi
+
+            REM_SEC=$(( EXP_EPOCH - NOW_EPOCH ))
+            HB_AGE=$(( NOW_EPOCH - HB_EPOCH ))
+            echo "Active run healthy? ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE"
+
+            if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2100 ] && [ "$HB_AGE" -lt 360 ]; then
+              echo "Current shift is healthy with >35m remaining -> skip"
+              echo "should_start=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "should_start=true" >> "$GITHUB_OUTPUT"
+
+  serve:
+    needs: watchdog
+    if: needs.watchdog.outputs.should_start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
     env:
+      MCP_PORT: "8765"
       GHIDRA_VERSION: "12.2"
       GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
       JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
       CLOUDFLARED_URL: https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-      GHIDRA_HEADLESS_MAXMEM: "10G"
-      REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
-      REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/.rea-ckpt
-      MCP_PORT: "8765"
+      NGROK_URL: https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+      GHIDRA_HEADLESS_MAXMEM: "6G"
       LIVE_BRANCH: mcp-live
     steps:
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: true
+          fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
         with:
-          node-version: "24.22.1"
-          package-manager-cache: false
+          path: |
+            ~/.cargo/registry/cache/
+            ~/.cargo/registry/index/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
 
-      - name: Install JDK 25
-        run: |
-          set -e
-          mkdir -p "$RUNNER_TEMP/jdk"
-          curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
-          tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
-          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/jdk/bin/java" -version
+      - name: Cache compiled rea-mcp binary
+        id: bin_cache
+        uses: actions/cache@v4
+        with:
+          path: target/release/rea-mcp
+          key: ${{ runner.os }}-rea-mcp-bin-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/*.rs', 'ghidra/**') }}
 
-      - name: Install Ghidra 12.2
-        run: |
-          set -e
-          curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
-          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
-          dir=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
-          echo "GHIDRA_INSTALL_DIR=$dir" >> "$GITHUB_ENV"
-          test -d "$dir" && echo "Ghidra at $dir"
+      - name: Setup Rust toolchain (only on binary cache miss)
+        if: steps.bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install REA + cloudflared
+      - name: Build rea-mcp release binary
+        if: steps.bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --release
+
+      - name: Verify rea-mcp binary
+        run: chmod +x ./target/release/rea-mcp && ./target/release/rea-mcp doctor --json
+
+      - name: Restore JDK 25 + Ghidra 12.2 cache
+        if: needs.watchdog.outputs.enable_ghidra == 'true'
+        id: ghidra_tools_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: v1-jdk25-ghidra-12.2-linux-x64
+
+      - name: Install JDK 25 + Ghidra 12.2 (on cache miss)
+        if: needs.watchdog.outputs.enable_ghidra == 'true'
+        shell: bash
         run: |
-          set -e
-          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
-          echo "$RUNNER_TEMP/rea-tool/node_modules/.bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          TOOLS="${{ runner.temp }}/tools"
+          mkdir -p "$TOOLS"
+          if [ ! -x "$TOOLS/jdk/bin/java" ]; then
+            mkdir -p "$TOOLS/jdk"
+            curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
+            tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$TOOLS/jdk" --strip-components=1
+            rm -f "$RUNNER_TEMP/jdk.tar.gz"
+          fi
+          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 2 -name analyzeHeadless | head -1)" ]; then
+            mkdir -p "$TOOLS/ghidra"
+            curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+            unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
+            rm -f "$RUNNER_TEMP/ghidra.zip"
+          fi
+          GHIDRA_DIR=$(find "$TOOLS/ghidra" -maxdepth 2 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          test -n "$GHIDRA_DIR" && test -x "$GHIDRA_DIR/support/analyzeHeadless"
+          echo "JAVA_HOME=$TOOLS/jdk" >> "$GITHUB_ENV"
+          echo "GHIDRA_INSTALL_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+          echo "$TOOLS/jdk/bin" >> "$GITHUB_PATH"
+          df -h /
+
+      - name: Restore Ghidra project & decompile cache
+        id: rea_cache_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .rea-cache
+          key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
+          restore-keys: |
+            rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-
+
+      - name: Install tunnel binaries
+        shell: bash
+        env:
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL "$CLOUDFLARED_URL" -o "$RUNNER_TEMP/bin/cloudflared"
           chmod +x "$RUNNER_TEMP/bin/cloudflared"
+          if [ -n "$NGROK_AUTHTOKEN" ]; then
+            curl -fsSL "$NGROK_URL" -o "$RUNNER_TEMP/ngrok.tgz"
+            tar -xzf "$RUNNER_TEMP/ngrok.tgz" -C "$RUNNER_TEMP/bin"
+            chmod +x "$RUNNER_TEMP/bin/ngrok"
+            rm -f "$RUNNER_TEMP/ngrok.tgz"
+          fi
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Doctor (tool listing)
-        run: rea mcp doctor --json 2>&1 | tee "$RUNNER_TEMP/doctor.json" || true
-
-      - name: Serve MCP over tunnel (tunnel + server + keepalive in one step)
+      - name: Run 24/7 MCP server, tunnel & watchdog supervisor
         shell: bash
+        env:
+          MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
+          CLOUDFLARED_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARED_TUNNEL_TOKEN }}
+          PUBLIC_MCP_URL: ${{ vars.PUBLIC_MCP_URL || secrets.PUBLIC_MCP_URL }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+          NGROK_DOMAIN: ${{ vars.NGROK_DOMAIN || secrets.NGROK_DOMAIN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          RUN_MINUTES: ${{ needs.watchdog.outputs.run_minutes }}
+          HANDOFF_LEAD_MINUTES: ${{ needs.watchdog.outputs.handoff_lead_minutes }}
+          ENABLE_GHIDRA: ${{ needs.watchdog.outputs.enable_ghidra }}
+          DEFAULT_BINARY: ${{ needs.watchdog.outputs.default_binary }}
         run: |
           set -uo pipefail
-          mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/.rea-cache"
+          RUN_MINS="${RUN_MINUTES:-325}"
+          if [ "$RUN_MINS" -gt 340 ]; then RUN_MINS=340; fi
+          HANDOFF_MINS="${HANDOFF_LEAD_MINUTES:-10}"
+          STARTED_AT=$(date -u +%FT%TZ)
+          DEADLINE=$(( $(date +%s) + RUN_MINS * 60 ))
+          EXPIRES_AT=$(date -u -d "@$DEADLINE" +%FT%TZ)
+          HANDOFF_AT=$(( DEADLINE - HANDOFF_MINS * 60 ))
+          HANDOFF_SENT=0
+          TUNNEL_MODE="none"
+          PUBLIC_URL=""
+          HEALTH_URL=""
+          MCP_PID=""
+          TUNNEL_PID=""
 
-          cloudflared tunnel --url "http://127.0.0.1:${MCP_PORT}" --no-autoupdate \
-            > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          start_mcp() {
+            local args=(
+              serve
+              --host 127.0.0.1
+              --port "${MCP_PORT}"
+              --default-binary "${GITHUB_WORKSPACE}/${DEFAULT_BINARY}"
+              --allowed-root "${GITHUB_WORKSPACE}"
+              --cache-dir "${GITHUB_WORKSPACE}/.rea-cache"
+              --ghidra-script-dir "${GITHUB_WORKSPACE}/ghidra"
+              --ghidra-maxmem "${GHIDRA_HEADLESS_MAXMEM}"
+            )
+            if [ "${ENABLE_GHIDRA}" = "true" ]; then
+              args+=(--preload-ghidra)
+            fi
+            if [ -n "${MCP_AUTH_TOKEN:-}" ]; then
+              args+=(--auth-token "${MCP_AUTH_TOKEN}")
+            fi
+            "${GITHUB_WORKSPACE}/target/release/rea-mcp" "${args[@]}" > "$RUNNER_TEMP/mcp.log" 2>&1 &
+            MCP_PID=$!
+            for i in $(seq 1 60); do
+              if curl -sf "http://127.0.0.1:${MCP_PORT}/health" >/dev/null 2>&1; then
+                echo "rea-mcp healthy (pid=$MCP_PID)"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "rea-mcp failed to become healthy"
+            tail -40 "$RUNNER_TEMP/mcp.log" || true
+            return 1
+          }
 
-          TUNNEL_HOST=""
-          for i in $(seq 1 90); do
-            TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" 2>/dev/null | head -1 | sed 's#https://##' || true)
-            [ -n "$TUNNEL_HOST" ] && break
-            sleep 2
-          done
-          if [ -z "$TUNNEL_HOST" ]; then echo "NO_TUNNEL"; tail -40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
-          echo "tunnel_host=$TUNNEL_HOST"
+          start_tunnel() {
+            if [ -n "${TUNNEL_PID:-}" ]; then
+              kill "$TUNNEL_PID" 2>/dev/null || true
+              wait "$TUNNEL_PID" 2>/dev/null || true
+              TUNNEL_PID=""
+            fi
+            PUBLIC_URL=""
+            HEALTH_URL=""
 
-          rea mcp --http --host 127.0.0.1 --port "${MCP_PORT}" \
-            --allowed-hosts "$TUNNEL_HOST" --allowed-hosts "127.0.0.1" \
-            > "$RUNNER_TEMP/mcp.log" 2>&1 &
+            # Tier 1: Permanent Cloudflare Named Tunnel
+            if [ -n "${CLOUDFLARED_TUNNEL_TOKEN:-}" ]; then
+              TUNNEL_MODE="cloudflare-named"
+              cloudflared tunnel --no-autoupdate run --token "${CLOUDFLARED_TUNNEL_TOKEN}" \
+                > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+              TUNNEL_PID=$!
+              sleep 4
+              if kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                if [ -n "${PUBLIC_MCP_URL:-}" ]; then
+                  base="${PUBLIC_MCP_URL%/}"
+                  if [[ "$base" == */mcp ]]; then
+                    PUBLIC_URL="$base"
+                    HEALTH_URL="${base%/mcp}/health"
+                  else
+                    PUBLIC_URL="${base}/mcp"
+                    HEALTH_URL="${base}/health"
+                  fi
+                fi
+                echo "Tier 1 cloudflare-named active: $PUBLIC_URL"
+                return 0
+              fi
+              echo "Tier 1 cloudflare-named failed, falling back..."
+            fi
 
-          ok=0
-          for i in $(seq 1 60); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${MCP_PORT}/mcp" \
-              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}' 2>/dev/null || true)
-            if echo "$code" | grep -q '200'; then ok=1; break; fi
-            sleep 2
-          done
-          echo "mcp_ready=$ok"
+            # Tier 2: ngrok (supports free static domain)
+            if [ -n "${NGROK_AUTHTOKEN:-}" ] && command -v ngrok >/dev/null 2>&1; then
+              TUNNEL_MODE="ngrok"
+              ngrok config add-authtoken "${NGROK_AUTHTOKEN}" >/dev/null 2>&1 || true
+              local ngrok_args=(http "127.0.0.1:${MCP_PORT}" --log=stdout)
+              if [ -n "${NGROK_DOMAIN:-}" ]; then
+                ngrok_args+=(--domain="${NGROK_DOMAIN}")
+              fi
+              ngrok "${ngrok_args[@]}" > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+              TUNNEL_PID=$!
+              for i in $(seq 1 30); do
+                base=$(curl -sf http://127.0.0.1:4040/api/tunnels 2>/dev/null \
+                  | jq -r '.tunnels[]? | select(.public_url | startswith("https://")) | .public_url' | head -1 || true)
+                if [ -n "$base" ]; then
+                  PUBLIC_URL="${base%/}/mcp"
+                  HEALTH_URL="${base%/}/health"
+                  echo "Tier 2 ngrok active: $PUBLIC_URL"
+                  return 0
+                fi
+                sleep 1
+              done
+              kill "$TUNNEL_PID" 2>/dev/null || true
+              TUNNEL_PID=""
+              echo "Tier 2 ngrok failed, falling back to quick tunnel..."
+            fi
 
-          git config user.email "rea-mcp@local"
-          git config user.name "rea-mcp"
-          git checkout -B "$LIVE_BRANCH"
-          mkdir -p mcp-live
-          printf '{"url":"https://%s/mcp","host":"%s","ready":%s,"run_id":"%s","updated":"%s"}\n' \
-            "$TUNNEL_HOST" "$TUNNEL_HOST" "$ok" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" \
-            > mcp-live/connection.json
-          git add mcp-live/connection.json
-          git commit -m "mcp live: $TUNNEL_HOST (run $GITHUB_RUN_ID)" || true
-          git push -f origin "$LIVE_BRANCH" || true
-          cat mcp-live/connection.json
+            # Tier 3: Cloudflare Quick Tunnel with retry & backoff
+            TUNNEL_MODE="cloudflare-quick"
+            for attempt in $(seq 1 8); do
+              rm -f "$RUNNER_TEMP/tunnel.log"
+              cloudflared tunnel --url "http://127.0.0.1:${MCP_PORT}" --no-autoupdate \
+                > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+              TUNNEL_PID=$!
+              for i in $(seq 1 35); do
+                if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                  break
+                fi
+                base=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" 2>/dev/null | head -1 || true)
+                if [ -n "$base" ]; then
+                  PUBLIC_URL="${base}/mcp"
+                  HEALTH_URL="${base}/health"
+                  echo "Tier 3 quick tunnel active (attempt $attempt): $PUBLIC_URL"
+                  return 0
+                fi
+                sleep 2
+              done
+              kill "$TUNNEL_PID" 2>/dev/null || true
+              wait "$TUNNEL_PID" 2>/dev/null || true
+              TUNNEL_PID=""
+              local backoff=$(( attempt * 8 + (RANDOM % 7) ))
+              echo "Quick tunnel attempt $attempt failed; retrying in ${backoff}s..."
+              sleep "$backoff"
+            done
+            return 1
+          }
 
-          # keepalive in the SAME step so background tunnel/server are not reaped
-          MINUTES="${{ github.event.inputs.keepalive_minutes }}"
-          MINUTES="${MINUTES:-45}"
-          DEADLINE=$(( $(date +%s) + MINUTES * 60 ))
+          WT="/tmp/mcp-live-wt"
+          publish_live() {
+            local ready_flag="$1"
+            local now_ts
+            now_ts=$(date -u +%FT%TZ)
+            local auth_req="false"
+            [ -n "${MCP_AUTH_TOKEN:-}" ] && auth_req="true"
+
+            for retry in 1 2 3; do
+              rm -rf "$WT"
+              git -C "$GITHUB_WORKSPACE" worktree prune || true
+              git -C "$GITHUB_WORKSPACE" fetch origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || true
+              if git -C "$GITHUB_WORKSPACE" show-ref --verify --quiet "refs/remotes/origin/${LIVE_BRANCH}"; then
+                git -C "$GITHUB_WORKSPACE" worktree add -B "$LIVE_BRANCH" "$WT" "origin/${LIVE_BRANCH}" >/dev/null 2>&1 || continue
+              else
+                git -C "$GITHUB_WORKSPACE" worktree add --orphan -b "$LIVE_BRANCH" "$WT" >/dev/null 2>&1 || continue
+              fi
+
+              git -C "$WT" config user.email "rea-mcp@local"
+              git -C "$WT" config user.name "rea-mcp"
+              mkdir -p "$WT/mcp-live"
+              jq -n \
+                --arg url "$PUBLIC_URL" \
+                --arg health "$HEALTH_URL" \
+                --arg mode "$TUNNEL_MODE" \
+                --argjson ready "$ready_flag" \
+                --argjson auth "$auth_req" \
+                --arg run_id "$GITHUB_RUN_ID" \
+                --arg started "$STARTED_AT" \
+                --arg hb "$now_ts" \
+                --arg exp "$EXPIRES_AT" \
+                '{
+                  url: (if $url == "" then null else $url end),
+                  health_url: (if $health == "" then null else $health end),
+                  transport: "streamable-http",
+                  auth_required: $auth,
+                  tunnel_mode: $mode,
+                  ready: $ready,
+                  run_id: $run_id,
+                  started_at: $started,
+                  heartbeat_at: $hb,
+                  expires_at: $exp
+                }' > "$WT/mcp-live/connection.json"
+
+              git -C "$WT" add mcp-live/connection.json
+              if git -C "$WT" commit -qm "mcp live ($TUNNEL_MODE, run $GITHUB_RUN_ID)"; then
+                if git -C "$WT" push origin "$LIVE_BRANCH" >/dev/null 2>&1; then
+                  return 0
+                fi
+              else
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Warning: failed to push mcp-live/connection.json after 3 retries"
+          }
+
+          cleanup_pids() {
+            echo "Stopping rea-mcp and tunnel..."
+            [ -n "${TUNNEL_PID:-}" ] && kill -TERM "$TUNNEL_PID" 2>/dev/null || true
+            [ -n "${MCP_PID:-}" ] && kill -TERM "$MCP_PID" 2>/dev/null || true
+            wait 2>/dev/null || true
+          }
+          trap cleanup_pids EXIT
+
+          start_mcp
+          start_tunnel || echo "Warning: tunnel unavailable; MCP still up locally"
+          publish_live "true"
+          cat "$WT/mcp-live/connection.json" 2>/dev/null || true
+
+          LAST_HB=$(date +%s)
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-            if [ -f /tmp/REA_STOP ]; then echo "stop file seen"; break; fi
-            # heartbeat: a bare GET proves tunnel+server alive without creating a
-            # session (initialize would evict the single live client session)
-            hb=$(curl -s -o /dev/null -w '%{http_code}' "https://${TUNNEL_HOST}/mcp" 2>/dev/null || true)
-            echo "heartbeat tunnel_http=$hb $(date -u +%FT%TZ)"
-            tail -2 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
-            sleep 30
+            sleep 60
+            NOW=$(date +%s)
+
+            # 1. Check MCP process & health
+            if ! kill -0 "$MCP_PID" 2>/dev/null || ! curl -sf "http://127.0.0.1:${MCP_PORT}/health" >/dev/null 2>&1; then
+              echo "rea-mcp unhealthy -> restarting"
+              kill -TERM "$MCP_PID" 2>/dev/null || true
+              wait "$MCP_PID" 2>/dev/null || true
+              start_mcp
+            fi
+
+            # 2. Check tunnel process & public health
+            TUNNEL_OK=1
+            if [ -z "${TUNNEL_PID:-}" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              TUNNEL_OK=0
+            elif [ -n "${HEALTH_URL:-}" ]; then
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || true)
+              if [ "$code" != "200" ]; then
+                echo "Public health returned HTTP $code"
+                TUNNEL_OK=0
+              fi
+            fi
+            if [ "$TUNNEL_OK" -eq 0 ]; then
+              echo "Tunnel dropped -> restarting"
+              if start_tunnel; then
+                publish_live "true"
+              fi
+            fi
+
+            # 3. Periodic heartbeat update (every 3 minutes)
+            if [ $(( NOW - LAST_HB )) -ge 180 ]; then
+              publish_live "true"
+              LAST_HB=$NOW
+            fi
+
+            # 4. Honor remote MCP_247_ENABLED kill-switch
+            ENABLED_NOW=$(curl -sf \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/variables/MCP_247_ENABLED" \
+              | jq -r '.value // "true"' 2>/dev/null || echo "true")
+            if [ "$ENABLED_NOW" = "false" ]; then
+              echo "Remote MCP_247_ENABLED=false detected -> stopping shift"
+              break
+            fi
+
+            # 5. Seamless overlap handoff before deadline (requires GH_PAT)
+            if [ "$HANDOFF_SENT" -eq 0 ] && [ "$NOW" -ge "$HANDOFF_AT" ]; then
+              HANDOFF_SENT=1
+              if [ -n "${GH_PAT:-}" ]; then
+                echo "Dispatching successor shift for zero-downtime handoff..."
+                curl -sf -X POST \
+                  -H "Authorization: Bearer ${GH_PAT}" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/dispatches" \
+                  -d "$(jq -n \
+                    --arg mins "$RUN_MINS" \
+                    --arg lead "$HANDOFF_MINS" \
+                    --arg ghidra "$ENABLE_GHIDRA" \
+                    --arg bin "$DEFAULT_BINARY" \
+                    '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, enable_ghidra:$ghidra, default_binary:$bin}}')" \
+                  || echo "Handoff dispatch failed (cron watchdog will cover)"
+              else
+                echo "GH_PAT not set -> cron watchdog will start successor shift"
+              fi
+            fi
           done
-          echo "keepalive ended"
+          echo "Shift deadline reached"
 
+      - name: Save warmed Ghidra project & decompile cache
+        if: always() && steps.rea_cache_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .rea-cache
+          key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
 
-      - name: Mark live URL down
+      - name: Mark mcp-live down (only if still owner)
         if: always()
         shell: bash
         run: |
-          git config user.email "rea-mcp@local"; git config user.name "rea-mcp"
-          git fetch origin "$LIVE_BRANCH" || true
-          git checkout -B "$LIVE_BRANCH" "origin/$LIVE_BRANCH" 2>/dev/null || git checkout -B "$LIVE_BRANCH"
-          mkdir -p mcp-live
-          printf '{"url":null,"ready":false,"run_id":"%s","updated":"%s"}\n' "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" > mcp-live/connection.json
-          git add mcp-live/connection.json
-          git commit -m "mcp down (run $GITHUB_RUN_ID)" || true
-          git push -f origin "$LIVE_BRANCH" || true
+          WT="/tmp/mcp-live-wt"
+          rm -rf "$WT"
+          git -C "$GITHUB_WORKSPACE" worktree prune || true
+          git -C "$GITHUB_WORKSPACE" fetch origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || exit 0
+          git -C "$GITHUB_WORKSPACE" show-ref --verify --quiet "refs/remotes/origin/${LIVE_BRANCH}" || exit 0
+          git -C "$GITHUB_WORKSPACE" worktree add -B "$LIVE_BRANCH" "$WT" "origin/${LIVE_BRANCH}" >/dev/null 2>&1 || exit 0
+          CUR_RUN=$(jq -r '.run_id // empty' "$WT/mcp-live/connection.json" 2>/dev/null || true)
+          if [ "$CUR_RUN" = "$GITHUB_RUN_ID" ]; then
+            git -C "$WT" config user.email "rea-mcp@local"
+            git -C "$WT" config user.name "rea-mcp"
+            jq -n --arg run_id "$GITHUB_RUN_ID" --arg upd "$(date -u +%FT%TZ)" \
+              '{url:null, health_url:null, ready:false, run_id:$run_id, updated:$upd}' \
+              > "$WT/mcp-live/connection.json"
+            git -C "$WT" add mcp-live/connection.json
+            git -C "$WT" commit -qm "mcp down (run $GITHUB_RUN_ID)" || true
+            git -C "$WT" push origin "$LIVE_BRANCH" || true
+          else
+            echo "Not marking down: mcp-live already owned by run_id=$CUR_RUN"
+          fi
 
-      - name: Dump logs
+      - name: Dump tail logs
         if: always()
         run: |
-          echo "=== mcp.log (tail) ==="; tail -60 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
-          echo "=== cloudflared.log (tail) ==="; tail -20 "$RUNNER_TEMP/cloudflared.log" 2>/dev/null || true
+          echo "=== mcp.log ==="; tail -60 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
+          echo "=== tunnel.log ==="; tail -40 "$RUNNER_TEMP/tunnel.log" 2>/dev/null || true
