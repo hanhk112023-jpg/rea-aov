@@ -2,7 +2,7 @@
 
 Dự án kết hợp **Rust MCP Gateway (`rea-mcp`)** với **bản `morluto/rea` (`rea-agents@latest`) đầy đủ** (285/285 tools, 6 prompts) và **Ghidra 12.2 Bridge** để chạy 24/7 trên GitHub Actions, tự động cập nhật bản `rea-agents` mới & mở public:
 
-> **Hướng dẫn sử dụng chi tiết:** xem [`MCP_GUIDE.md`](MCP_GUIDE.md) để biết bảng thống kê chi tiết công cụ chạy ngay vs cần CLI ngoài trên runner, cách kết nối Claude/Cursor/`curl`, quy trình dịch ngược thực chiến, upload file từ xa và cập nhật nóng `update_rea`.
+> **Hướng dẫn sử dụng chi tiết:** xem [`MCP_GUIDE.md`](MCP_GUIDE.md) để tra cứu các HTTP/MCP endpoints, cách kết nối client/`curl`, danh mục 294 công cụ, 6 REA prompts, resource `rea://evidence/{evidence_id}` và ví dụ gọi tool thực tế.
 
 ---
 
