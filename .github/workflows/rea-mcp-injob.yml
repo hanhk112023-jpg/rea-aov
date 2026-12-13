@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   mcp:
@@ -23,7 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          persist-credentials: true
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -75,9 +76,12 @@ jobs:
           if [ "$ok" != "1" ]; then echo "=== mcp.log ==="; cat "$RUNNER_TEMP/mcp.log"; exit 1; fi
 
           # drive it with the in-job MCP client
+          git config user.email "rea-mcp@local"
+          git config user.name "rea-mcp"
           MCP_URL="http://127.0.0.1:${MCP_PORT}/mcp" \
           BIN_PATH="$GITHUB_WORKSPACE/bin/AWSS3" \
           OUT_DIR="$GITHUB_WORKSPACE/rea-mcp-out" \
+          PUSH_RESULTS=1 \
           python3 mcp_injob.py
           RC=$?
 

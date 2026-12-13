@@ -9,6 +9,7 @@ tunnel is needed. Addresses are file offsets == analysis addresses
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -74,8 +75,20 @@ def tool(name, args, timeout=1800):
 
 
 def save(name, payload):
-    with open(os.path.join(OUT, name + ".json"), "w") as f:
+    path = os.path.join(OUT, name + ".json")
+    with open(path, "w") as f:
         json.dump(payload, f, indent=2)
+    # durable: push each result so a runner shutdown mid-run keeps finished work
+    if os.environ.get("PUSH_RESULTS") == "1":
+        try:
+            subprocess.run(["git", "add", "-A", "rea-mcp-out"], check=False,
+                           capture_output=True)
+            subprocess.run(["git", "commit", "-qm", f"mcp result: {name}"], check=False,
+                           capture_output=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD:mcp-results"], check=False,
+                           capture_output=True, timeout=120)
+        except Exception as e:
+            log(f"push failed: {e}")
 
 
 def text_of(data):
