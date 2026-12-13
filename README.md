@@ -1,13 +1,15 @@
 # `rea-mcp` — Unified Rust Gateway + Full `morluto/rea` (`rea-agents`) + Ghidra 12.2
 
-Dự án kết hợp **Rust MCP Gateway (`rea-mcp`)** với **bản `morluto/rea` (`rea-agents@latest`) đầy đủ** (285+ tools, 6 prompts) và **Ghidra 12.2 Bridge** để chạy 24/7 trên GitHub Actions, tự động cập nhật bản `rea-agents` mới & mở public:
+Dự án kết hợp **Rust MCP Gateway (`rea-mcp`)** với **bản `morluto/rea` (`rea-agents@latest`) đầy đủ** (285/285 tools, 6 prompts) và **Ghidra 12.2 Bridge** để chạy 24/7 trên GitHub Actions, tự động cập nhật bản `rea-agents` mới & mở public:
+
+> **Hướng dẫn sử dụng chi tiết:** xem [`MCP_GUIDE.md`](MCP_GUIDE.md) để biết bảng thống kê chi tiết công cụ chạy ngay vs cần CLI ngoài trên runner, cách kết nối Claude/Cursor/`curl`, quy trình dịch ngược thực chiến, upload file từ xa và cập nhật nóng `update_rea`.
 
 ---
 
 ## Kiến trúc hợp nhất (Unified Gateway)
 
 1. **Full `morluto/rea` (`rea-agents`) Upstream (`--upstream-rea-bin`)**:
-   - Cung cấp trọn vẹn **285+ tools & 6 prompts** của `morluto/rea` (native, Android/APK, JS/Electron, .NET/IL2CPP, WASM, EVM, SQLite, Frida, YARA, v.v.).
+   - Cung cấp trọn vẹn **285 tools & 6 prompts** của `morluto/rea` (native, Android/APK, JS/Electron, .NET/IL2CPP, WASM, EVM, SQLite, Frida, YARA, v.v.).
    - `rea-mcp` đứng trước làm proxy multiplexer: giữ 1 session bền vững tới `rea-agents` và **tự động khởi tạo lại nếu bị evict**, giúp **nhiều client kết nối đồng thời không bao giờ bị lỗi `404 Session not found`**.
 2. **Tầng tăng tốc phân tích tĩnh 100% Rust (`src/binary/`)**:
    - Đọc `bin/AWSS3` (72.6 MB ARM64 Mach-O) qua `memmap2` + `goblin` trong **< 1 giây** (tránh lỗi 16 GB OOM khi Ghidra auto-analysis toàn binary).
@@ -20,9 +22,9 @@ Dự án kết hợp **Rust MCP Gateway (`rea-mcp`)** với **bản `morluto/rea
 
 ---
 
-## Tools hợp nhất (295+ tools)
+## Tools hợp nhất (294 tools)
 
-* **Tất cả 285+ tools từ `morluto/rea` (`rea-agents`)** + 6 prompts + resources.
+* **Tất cả 285 tools từ `morluto/rea` (`rea-agents`)** + 6 prompts + 1 resource template (`rea://evidence/{evidence_id}`).
 * **Upload & Quản lý từ xa**: `upload_binary`, `open_binary_url`, `ghidra_status`, `update_rea`.
 * **Phân tích tĩnh nhanh & tăng tốc Mach-O/ELF/PE**: `binary_session`, `open_binary`, `binary_overview`, `list_segments`, `list_procedures`, `search_procedures`, `list_imports`, `list_exports`, `list_strings`, `search_strings`, `objc_classes`, `procedure_disassembly`, `procedure_pseudo_code`, `xrefs_to`, `read_bytes` (có thể truyền `"backend": "upstream"` để ép đi thẳng qua `rea-agents`).
 
