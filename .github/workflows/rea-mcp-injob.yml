@@ -1,0 +1,95 @@
+# Run REA as a real MCP server (streamable HTTP) and drive it with an in-job MCP
+# client on the same runner — no tunnel. The client opens AWSS3 and decompiles the
+# licence-layer functions, writing JSON to an artifact.
+name: REA MCP in-job
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mcp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+      JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
+      GHIDRA_HEADLESS_MAXMEM: "10G"
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
+      REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/.rea-ckpt
+      MCP_PORT: "8765"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Install JDK 25
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/jdk"
+          curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
+          tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+
+      - name: Install Ghidra 12.2
+        run: |
+          set -e
+          curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
+          dir=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          echo "GHIDRA_INSTALL_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Install REA
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
+          echo "$RUNNER_TEMP/rea-tool/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Serve MCP + drive in-job client
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+
+          # start the MCP server over streamable HTTP on localhost
+          rea mcp --http --host 127.0.0.1 --port "${MCP_PORT}" --allowed-hosts 127.0.0.1 \
+            > "$RUNNER_TEMP/mcp.log" 2>&1 &
+          MCP_PID=$!
+
+          ok=0
+          for i in $(seq 1 90); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${MCP_PORT}/mcp" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}' 2>/dev/null || true)
+            if echo "$code" | grep -q '200'; then ok=1; break; fi
+            sleep 2
+          done
+          echo "mcp_ready=$ok"
+          if [ "$ok" != "1" ]; then echo "=== mcp.log ==="; cat "$RUNNER_TEMP/mcp.log"; exit 1; fi
+
+          # drive it with the in-job MCP client
+          MCP_URL="http://127.0.0.1:${MCP_PORT}/mcp" \
+          BIN_PATH="$GITHUB_WORKSPACE/bin/AWSS3" \
+          OUT_DIR="$GITHUB_WORKSPACE/rea-mcp-out" \
+          python3 mcp_injob.py
+          RC=$?
+
+          echo "=== mcp.log (tail) ==="; tail -30 "$RUNNER_TEMP/mcp.log" || true
+          kill "$MCP_PID" 2>/dev/null || true
+          exit $RC
+
+      - name: Upload MCP results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rea-mcp-out
+          path: ${{ github.workspace }}/rea-mcp-out
+          if-no-files-found: warn
+          retention-days: 7
