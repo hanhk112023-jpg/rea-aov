@@ -1,7 +1,12 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "49066641209",
-  "updated": "2026-12-13T04:32:21Z"
+  "url": "https://enabling-reflected-point-partnership.trycloudflare.com/mcp",
+  "health_url": "https://enabling-reflected-point-partnership.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "49067086769",
+  "started_at": "2026-12-13T04:35:23Z",
+  "heartbeat_at": "2026-12-13T04:36:00Z",
+  "expires_at": "2026-12-13T10:00:23Z"
 }
