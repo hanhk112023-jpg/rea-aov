@@ -16,7 +16,7 @@ jobs:
     env:
       GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
       JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
-      GHIDRA_HEADLESS_MAXMEM: "10G"
+      GHIDRA_HEADLESS_MAXMEM: "8G"
       REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
       REA_GHIDRA_CHECKPOINT_DIR: ${{ github.workspace }}/.rea-ckpt
       MCP_PORT: "8765"
@@ -52,6 +52,16 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/rea-tool" --no-audit --no-fund --ignore-scripts --save-exact rea-agents@7.1.0
           echo "$RUNNER_TEMP/rea-tool/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Add swap (Ghidra analysis of 72MB can exceed 16GB RAM)
+        shell: bash
+        run: |
+          set -e
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
       - name: Serve MCP + drive in-job client
         shell: bash

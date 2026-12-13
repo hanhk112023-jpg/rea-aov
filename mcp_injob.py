@@ -144,14 +144,10 @@ def main():
     for name, addr in targets.items():
         log(f"procedure_pseudo_code {name} @ {addr}")
         st, d = tool("procedure_pseudo_code",
-                     {"procedure": addr, "analysis": "independent_fresh", "detail": "complete"},
-                     timeout=900)
+                     {"procedure": addr, "detail": "complete"},
+                     timeout=1200)
         save(f"pseudo_{name}", {"addr": addr, "status": st, "result": text_of(d)})
         log(f"  -> {st}")
-        if st != 200:
-            st2, d2 = tool("analyze_function", {"procedure": addr, "detail": "complete"}, timeout=900)
-            save(f"analyze_{name}", {"addr": addr, "status": st2, "result": text_of(d2)})
-            log(f"  analyze fallback -> {st2}")
 
     log("done")
 
