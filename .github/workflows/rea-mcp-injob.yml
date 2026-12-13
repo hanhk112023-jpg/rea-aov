@@ -98,7 +98,7 @@ jobs:
         id: rea_cache_restore
         uses: actions/cache/restore@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
           restore-keys: |
             rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-
@@ -107,13 +107,13 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/.rea-cache" "$GITHUB_WORKSPACE/rea-mcp-out"
+          mkdir -p "$GITHUB_WORKSPACE/rea-cache" "$GITHUB_WORKSPACE/rea-mcp-out"
           ./target/release/rea-mcp serve \
             --host 127.0.0.1 \
             --port "${MCP_PORT}" \
             --default-binary "$GITHUB_WORKSPACE/bin/AWSS3" \
             --allowed-root "$GITHUB_WORKSPACE" \
-            --cache-dir "$GITHUB_WORKSPACE/.rea-cache" \
+            --cache-dir "$GITHUB_WORKSPACE/rea-cache" \
             --ghidra-script-dir "$GITHUB_WORKSPACE/ghidra" \
             --ghidra-maxmem "$GHIDRA_HEADLESS_MAXMEM" \
             > "$RUNNER_TEMP/mcp.log" 2>&1 &
@@ -154,7 +154,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
 
       - name: Upload MCP results

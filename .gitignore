@@ -1,6 +1,7 @@
 /target
 /.rea-ckpt
 /.rea-cache
+/rea-cache
 /rea-mcp-out
 *.o
 *.log

@@ -230,7 +230,7 @@ jobs:
         id: rea_cache_restore
         uses: actions/cache/restore@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
           restore-keys: |
             rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-
@@ -268,7 +268,7 @@ jobs:
           DEFAULT_BINARY: ${{ needs.watchdog.outputs.default_binary }}
         run: |
           set -uo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/.rea-cache"
+          mkdir -p "$GITHUB_WORKSPACE/rea-cache"
           RUN_MINS="${RUN_MINUTES:-325}"
           if [ "$RUN_MINS" -gt 340 ]; then RUN_MINS=340; fi
           HANDOFF_MINS="${HANDOFF_LEAD_MINUTES:-10}"
@@ -290,7 +290,7 @@ jobs:
               --port "${MCP_PORT}"
               --default-binary "${GITHUB_WORKSPACE}/${DEFAULT_BINARY}"
               --allowed-root "${GITHUB_WORKSPACE}"
-              --cache-dir "${GITHUB_WORKSPACE}/.rea-cache"
+              --cache-dir "${GITHUB_WORKSPACE}/rea-cache"
               --ghidra-script-dir "${GITHUB_WORKSPACE}/ghidra"
               --ghidra-maxmem "${GHIDRA_HEADLESS_MAXMEM}"
             )
@@ -549,7 +549,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
 
       - name: Mark mcp-live down (only if still owner)

@@ -11,7 +11,7 @@ Dự án viết lại hoàn toàn bằng **Rust** (thay thế Node.js `rea-agent
    - Tự giải mã `LC_FUNCTION_STARTS`, `LC_SYMTAB`, imports/exports, `__cfstring`, `__objc_selrefs`, `__objc_classlist` / `__objc_catlist` (hỗ trợ cả `small_method_list_t` relative của Apple & PAC/chained-fixups).
    - Disassembly ARM64/x86_64 bằng `capstone` kèm chú thích thông minh `ADRP+ADD/LDR` (`@"string"`, `sel "selector"`, `got:symbol`) và quét `xrefs_to` ARM64 tốc độ cao.
 2. **Cầu nối Ghidra 12.2 bền vững (`ghidra/ReaDecompileBridge.java` + `src/ghidra/`)**:
-   - Chỉ gọi `analyzeHeadless ... -import -noanalysis` **1 lần duy nhất** theo SHA-256 (lưu cache `.rea-cache/ghidra/`).
+   - Chỉ gọi `analyzeHeadless ... -import -noanalysis` **1 lần duy nhất** theo SHA-256 (lưu cache `rea-cache/ghidra/`).
    - Giữ **1 tiến trình Java bridge duy nhất** giao tiếp qua loopback TCP (`127.0.0.1`), tự động disassemble + `CreateFunctionCmd` + `DecompInterface` cho **từng hàm được yêu cầu** (~0.3s/hàm khi bridge đã warm) kèm cache JSON hai tầng (RAM + ổ đĩa).
    - Tự động fallback sang chế độ tái dựng pseudo-C bằng Rust (`native_fallback`) nếu không có Ghidra.
 3. **MCP Server (`src/mcp/`) & CLI (`src/cli/`)**:
@@ -80,7 +80,7 @@ cargo build --release
 
 ## Hướng dẫn cấu hình chạy 24/7 trên GitHub Actions
 
-Workflow `.github/workflows/rea-mcp.yml` chạy theo cơ chế **nối ca liên tục (~5h25m/ca)** kết hợp cron `watchdog` mỗi 30 phút và tự dọn >30 GB rác trên runner + cache `rea-mcp`, JDK 25, Ghidra 12.2 và `.rea-cache`.
+Workflow `.github/workflows/rea-mcp.yml` chạy theo cơ chế **nối ca liên tục (~5h25m/ca)** kết hợp cron `watchdog` mỗi 30 phút và tự dọn >30 GB rác trên runner + cache `rea-mcp`, JDK 25, Ghidra 12.2 và `rea-cache`.
 
 ### 1. Bật URL cố định (khuyên dùng để không bị đổi URL khi nối ca)
 

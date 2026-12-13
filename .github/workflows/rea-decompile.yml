@@ -94,7 +94,7 @@ jobs:
         id: rea_cache_restore
         uses: actions/cache/restore@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
           restore-keys: |
             rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-
@@ -126,7 +126,7 @@ jobs:
             ./target/release/rea-mcp decompile bin/AWSS3 \
               --target "$off" \
               --provider "${{ inputs.provider || 'auto' }}" \
-              --cache-dir "$GITHUB_WORKSPACE/.rea-cache" \
+              --cache-dir "$GITHUB_WORKSPACE/rea-cache" \
               --ghidra-script-dir "$GITHUB_WORKSPACE/ghidra" \
               --ghidra-maxmem "$GHIDRA_HEADLESS_MAXMEM" \
               --json > "$OUT/decompile_${name}.json" 2> "$OUT/decompile_${name}.stderr" || true
@@ -137,7 +137,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: .rea-cache
+          path: rea-cache
           key: rea-cache-${{ hashFiles('bin/AWSS3') }}-ghidra-12.2-${{ github.run_id }}
 
       - name: Upload reports

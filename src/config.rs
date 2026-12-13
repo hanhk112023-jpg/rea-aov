@@ -33,7 +33,7 @@ impl Default for ServerConfig {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let cache_dir = std::env::var_os("REA_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.join(".rea-cache"));
+            .unwrap_or_else(|| cwd.join("rea-cache"));
         let ghidra_dir = std::env::var_os("GHIDRA_INSTALL_DIR").map(PathBuf::from);
         let ghidra_maxmem =
             std::env::var("GHIDRA_HEADLESS_MAXMEM").unwrap_or_else(|_| "6G".to_string());

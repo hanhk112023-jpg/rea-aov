@@ -110,7 +110,19 @@ impl GhidraManager {
 
     fn project_dir_for(&self, sha256: &str) -> PathBuf {
         let prefix = &sha256[..sha256.len().min(16)];
-        self.config.cache_dir.join("ghidra").join(prefix)
+        let candidate = self.config.cache_dir.join("ghidra").join(prefix);
+        let has_dot_component = candidate.components().any(|c| {
+            if let std::path::Component::Normal(os) = c {
+                os.to_str().is_some_and(|s| s.starts_with('.'))
+            } else {
+                false
+            }
+        });
+        if has_dot_component {
+            std::env::temp_dir().join("rea-ghidra").join(prefix)
+        } else {
+            candidate
+        }
     }
 
     pub async fn status(&self) -> GhidraStatus {
