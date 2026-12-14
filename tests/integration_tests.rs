@@ -86,10 +86,10 @@ fn test_awss3_macho_objc_disasm_xrefs() {
     // Verify fast ARM64 xref scan on a known address/selref
     let target_va = bin
         .objc_selrefs_by_va
-        .keys()
-        .next()
-        .copied()
-        .unwrap_or(0xc304);
+        .iter()
+        .find(|(_, sel)| sel.as_str() == "_licenseContext")
+        .map(|(&va, _)| va)
+        .unwrap_or(0xa6e8);
     let xrefs = find_xrefs_to(&bin, target_va, 20);
     assert!(
         !xrefs.is_empty(),

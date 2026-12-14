@@ -74,18 +74,21 @@ jobs:
           TOOLS="${{ runner.temp }}/tools"
           mkdir -p "$TOOLS"
           if [ ! -x "$TOOLS/jdk/bin/java" ]; then
+            rm -rf "$TOOLS/jdk"
             mkdir -p "$TOOLS/jdk"
             curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
             tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$TOOLS/jdk" --strip-components=1
             rm -f "$RUNNER_TEMP/jdk.tar.gz"
           fi
-          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 2 -name analyzeHeadless | head -1)" ]; then
+          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 3 -path '*/support/analyzeHeadless' -type f | head -1)" ]; then
+            rm -rf "$TOOLS/ghidra"
             mkdir -p "$TOOLS/ghidra"
             curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
-            unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
+            unzip -oq "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
             rm -f "$RUNNER_TEMP/ghidra.zip"
           fi
           GHIDRA_DIR=$(find "$TOOLS/ghidra" -maxdepth 2 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          test -n "$GHIDRA_DIR" && test -x "$GHIDRA_DIR/support/analyzeHeadless"
           echo "JAVA_HOME=$TOOLS/jdk" >> "$GITHUB_ENV"
           echo "GHIDRA_INSTALL_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
           echo "$TOOLS/jdk/bin" >> "$GITHUB_PATH"

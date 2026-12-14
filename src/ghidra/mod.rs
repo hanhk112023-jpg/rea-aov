@@ -456,11 +456,12 @@ impl GhidraManager {
 
         match res {
             Ok(out) => Ok(out),
-            Err(err) if matches!(err, ReaError::GhidraFailed(_) | ReaError::Timeout(_)) => {
-                if !self.is_available() {
-                    return Err(err);
-                }
-                warn!("Ghidra bridge error ({err}), resetting bridge and retrying once");
+            Err(ReaError::GhidraFailed(ref msg))
+                if self.is_available()
+                    && !msg.contains("process: timeout")
+                    && !msg.contains("mismatch") =>
+            {
+                warn!("Ghidra bridge error ({msg}), resetting bridge and retrying once");
                 {
                     let mut guard = self.bridge.lock().await;
                     if let Some(old) = guard.take() {

@@ -36,7 +36,7 @@ on:
         required: false
         default: "latest"
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7,22,37,52 * * * *"
 
 permissions:
   contents: write
@@ -105,14 +105,15 @@ jobs:
             exit 0
           fi
 
-          ACTIVE_IDS=$(curl -sf \
+          ACTIVE_JSON=$(curl -sf \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/actions/workflows/rea-mcp.yml/runs?status=in_progress&per_page=20" \
-            | jq -r --arg self "$GITHUB_RUN_ID" '.workflow_runs[]? | select((.id | tostring) != $self) | .id' || true)
+            "https://api.github.com/repos/${REPO}/actions/workflows/rea-mcp.yml/runs?per_page=25" \
+            | jq -c --arg self "$GITHUB_RUN_ID" '[.workflow_runs[]? | select((.status == "in_progress" or .status == "queued") and ((.id | tostring) != $self))]' || echo '[]')
+          ACTIVE_IDS=$(echo "$ACTIVE_JSON" | jq -r '.[].id' || true)
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_ACTION:-start}" = "stop" ]; then
-            echo "Stop requested -> cancelling active shifts"
+            echo "Stop requested -> cancelling active/queued shifts"
             for rid in $ACTIVE_IDS; do
               curl -sf -X POST \
                 -H "Authorization: Bearer $GH_TOKEN" \
@@ -126,8 +127,8 @@ jobs:
             exit 0
           fi
 
-          ACTIVE_COUNT=$(printf '%s\n' "$ACTIVE_IDS" | sed '/^$/d' | wc -l)
-          echo "Other active rea-mcp runs: $ACTIVE_COUNT"
+          ACTIVE_COUNT=$(echo "$ACTIVE_JSON" | jq 'length')
+          echo "Other active/queued rea-mcp runs: $ACTIVE_COUNT"
 
           if [ "$ACTIVE_COUNT" -ge 2 ]; then
             echo "Handoff already active (2+ runs) -> skip"
@@ -168,12 +169,26 @@ jobs:
             fi
 
             if [ "$EVENT_NAME" = "schedule" ]; then
+              OTHER_STATUS=$(echo "$ACTIVE_JSON" | jq -r '.[0].status // empty')
+              OTHER_CREATED=$(echo "$ACTIVE_JSON" | jq -r '.[0].created_at // empty')
+              OTHER_CREATED_EPOCH=0
+              [ -n "$OTHER_CREATED" ] && OTHER_CREATED_EPOCH=$(date -u -d "$OTHER_CREATED" +%s 2>/dev/null || echo 0)
+              OTHER_AGE=$(( NOW_EPOCH - OTHER_CREATED_EPOCH ))
+
+              if [ "$OTHER_STATUS" = "queued" ] || [ "$OTHER_AGE" -lt 360 ]; then
+                echo "Current shift is still starting/queued (status=$OTHER_STATUS age=${OTHER_AGE}s) -> skip"
+                echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
+                echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
+                echo "should_start=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+
               REM_SEC=$(( EXP_EPOCH - NOW_EPOCH ))
               HB_AGE=$(( NOW_EPOCH - HB_EPOCH ))
               echo "Active run healthy? ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE ver=$LIVE_TARGET_VER"
 
-              if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2100 ] && [ "$HB_AGE" -lt 360 ]; then
-                echo "Current shift is healthy with >35m remaining -> skip"
+              if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2400 ] && [ "$HB_AGE" -lt 720 ]; then
+                echo "Current shift is healthy with >40m remaining -> skip"
                 echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
                 echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
                 echo "should_start=false" >> "$GITHUB_OUTPUT"
@@ -223,9 +238,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-reg-
 
-      - name: Cache compiled rea-mcp binary
+      - name: Restore compiled rea-mcp binary cache
         id: bin_cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: target/release/rea-mcp
           key: ${{ runner.os }}-rea-mcp-bin-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/*.rs', 'ghidra/**') }}
@@ -241,10 +256,17 @@ jobs:
       - name: Verify rea-mcp binary
         run: chmod +x ./target/release/rea-mcp && ./target/release/rea-mcp doctor --json
 
+      - name: Save compiled rea-mcp binary cache
+        if: steps.bin_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/release/rea-mcp
+          key: ${{ runner.os }}-rea-mcp-bin-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/*.rs', 'ghidra/**') }}
+
       - uses: actions/setup-node@v4
         with:
           node-version: "24.x"
-          package-manager-cache: false
 
       - name: Restore full morluto/rea (rea-agents) cache
         id: rea_npm_cache
@@ -325,7 +347,7 @@ jobs:
       - name: Restore JDK 25 + Ghidra 12.2 cache
         if: needs.watchdog.outputs.enable_ghidra == 'true'
         id: ghidra_tools_cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/tools
           key: v1-jdk25-ghidra-12.2-linux-x64
@@ -338,15 +360,17 @@ jobs:
           TOOLS="${{ runner.temp }}/tools"
           mkdir -p "$TOOLS"
           if [ ! -x "$TOOLS/jdk/bin/java" ]; then
+            rm -rf "$TOOLS/jdk"
             mkdir -p "$TOOLS/jdk"
             curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
             tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$TOOLS/jdk" --strip-components=1
             rm -f "$RUNNER_TEMP/jdk.tar.gz"
           fi
-          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 2 -name analyzeHeadless | head -1)" ]; then
+          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 3 -path '*/support/analyzeHeadless' -type f | head -1)" ]; then
+            rm -rf "$TOOLS/ghidra"
             mkdir -p "$TOOLS/ghidra"
             curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
-            unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
+            unzip -oq "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
             rm -f "$RUNNER_TEMP/ghidra.zip"
           fi
           GHIDRA_DIR=$(find "$TOOLS/ghidra" -maxdepth 2 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
@@ -355,6 +379,14 @@ jobs:
           echo "GHIDRA_INSTALL_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
           echo "$TOOLS/jdk/bin" >> "$GITHUB_PATH"
           df -h /
+
+      - name: Save JDK 25 + Ghidra 12.2 cache
+        if: needs.watchdog.outputs.enable_ghidra == 'true' && steps.ghidra_tools_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: v1-jdk25-ghidra-12.2-linux-x64
 
       - name: Restore Ghidra project & decompile cache
         id: rea_cache_restore
@@ -413,7 +445,9 @@ jobs:
           DEADLINE=$(( $(date +%s) + RUN_MINS * 60 ))
           EXPIRES_AT=$(date -u -d "@$DEADLINE" +%FT%TZ)
           HANDOFF_AT=$(( DEADLINE - HANDOFF_MINS * 60 ))
-          HANDOFF_SENT=0
+          HANDOFF_CONFIRMED=0
+          HANDOFF_ATTEMPTS=0
+          TUNNEL_FAILS=0
           TUNNEL_MODE="none"
           PUBLIC_URL=""
           HEALTH_URL=""
@@ -514,7 +548,7 @@ jobs:
               echo "Tier 2 ngrok failed, falling back to quick tunnel..."
             fi
 
-            # Tier 3: Cloudflare Quick Tunnel with retry & backoff
+            # Tier 3: Cloudflare Quick Tunnel with retry, backoff & DNS readiness check
             TUNNEL_MODE="cloudflare-quick"
             for attempt in $(seq 1 8); do
               rm -f "$RUNNER_TEMP/tunnel.log"
@@ -529,6 +563,13 @@ jobs:
                 if [ -n "$base" ]; then
                   PUBLIC_URL="${base}/mcp"
                   HEALTH_URL="${base}/health"
+                  for j in $(seq 1 8); do
+                    if curl -sf --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+                      echo "Tier 3 quick tunnel active & reachable (attempt $attempt, probe $j): $PUBLIC_URL"
+                      return 0
+                    fi
+                    sleep 3
+                  done
                   echo "Tier 3 quick tunnel active (attempt $attempt): $PUBLIC_URL"
                   return 0
                 fi
@@ -569,7 +610,7 @@ jobs:
             for retry in 1 2 3; do
               rm -rf "$WT"
               git -C "$GITHUB_WORKSPACE" worktree prune || true
-              git -C "$GITHUB_WORKSPACE" fetch origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || true
+              git -C "$GITHUB_WORKSPACE" fetch --depth=1 origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || true
               if git -C "$GITHUB_WORKSPACE" show-ref --verify --quiet "refs/remotes/origin/${LIVE_BRANCH}"; then
                 git -C "$GITHUB_WORKSPACE" worktree add -B "$LIVE_BRANCH" "$WT" "origin/${LIVE_BRANCH}" >/dev/null 2>&1 || continue
               else
@@ -654,34 +695,50 @@ jobs:
             sleep 60
             NOW=$(date +%s)
 
-            # 1. Check MCP process & health
-            if ! kill -0 "$MCP_PID" 2>/dev/null || ! curl -sf "http://127.0.0.1:${MCP_PORT}/health" >/dev/null 2>&1; then
-              echo "rea-mcp unhealthy -> restarting"
-              kill -TERM "$MCP_PID" 2>/dev/null || true
+            # 1. Check MCP process & health (retry once after 3s before restarting)
+            if ! kill -0 "$MCP_PID" 2>/dev/null; then
+              echo "rea-mcp exited -> restarting"
               wait "$MCP_PID" 2>/dev/null || true
               start_mcp
-            fi
-
-            # 2. Check tunnel process & public health
-            TUNNEL_OK=1
-            if [ -z "${TUNNEL_PID:-}" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              TUNNEL_OK=0
-            elif [ -n "${HEALTH_URL:-}" ]; then
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || true)
-              if [ "$code" != "200" ]; then
-                echo "Public health returned HTTP $code"
-                TUNNEL_OK=0
+            elif ! curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" >/dev/null 2>&1; then
+              sleep 3
+              if ! curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" >/dev/null 2>&1; then
+                echo "rea-mcp unhealthy twice in a row -> restarting"
+                kill -TERM "$MCP_PID" 2>/dev/null || true
+                wait "$MCP_PID" 2>/dev/null || true
+                start_mcp
               fi
             fi
-            if [ "$TUNNEL_OK" -eq 0 ]; then
+
+            # 2. Check tunnel process & public health (require 2 failed rounds to avoid spurious URL flips)
+            if [ -z "${TUNNEL_PID:-}" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Tunnel process exited"
+              TUNNEL_FAILS=2
+            elif [ -n "${HEALTH_URL:-}" ]; then
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || true)
+              if [ "$code" = "200" ]; then
+                TUNNEL_FAILS=0
+              else
+                sleep 5
+                code2=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || true)
+                if [ "$code2" = "200" ]; then
+                  TUNNEL_FAILS=0
+                else
+                  TUNNEL_FAILS=$(( TUNNEL_FAILS + 1 ))
+                  echo "Public health returned HTTP ${code}/${code2} (consecutive failures=$TUNNEL_FAILS)"
+                fi
+              fi
+            fi
+            if [ "$TUNNEL_FAILS" -ge 2 ]; then
               echo "Tunnel dropped -> restarting"
+              TUNNEL_FAILS=0
               if start_tunnel; then
                 publish_live "true"
               fi
             fi
 
-            # 3. Periodic heartbeat update (every 3 minutes)
-            if [ $(( NOW - LAST_HB )) -ge 180 ]; then
+            # 3. Periodic heartbeat update (every 5 minutes)
+            if [ $(( NOW - LAST_HB )) -ge 300 ]; then
               publish_live "true"
               LAST_HB=$NOW
             fi
@@ -697,32 +754,46 @@ jobs:
               break
             fi
 
-            # 5. Seamless overlap handoff before deadline (requires GH_PAT)
-            if [ "$HANDOFF_SENT" -eq 0 ] && [ "$NOW" -ge "$HANDOFF_AT" ]; then
-              HANDOFF_SENT=1
+            # 5. Verified retryable overlap handoff before deadline (requires GH_PAT)
+            if [ "$HANDOFF_CONFIRMED" -eq 0 ] && [ "$NOW" -ge "$HANDOFF_AT" ]; then
               if [ -n "${GH_PAT:-}" ]; then
-                echo "Dispatching successor shift for zero-downtime handoff..."
-                curl -sf -X POST \
+                OTHER_ACTIVE=$(curl -sf \
                   -H "Authorization: Bearer ${GH_PAT}" \
                   -H "Accept: application/vnd.github+json" \
-                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/dispatches" \
-                  -d "$(jq -n \
-                    --arg mins "$RUN_MINS" \
-                    --arg lead "$HANDOFF_MINS" \
-                    --arg ghidra "$ENABLE_GHIDRA" \
-                    --arg bin "$DEFAULT_BINARY" \
-                    --arg rver "latest" \
-                    '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, enable_ghidra:$ghidra, default_binary:$bin, rea_version:$rver}}')" \
-                  || echo "Handoff dispatch failed (cron watchdog will cover)"
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/runs?per_page=10" \
+                  | jq -r --arg self "$GITHUB_RUN_ID" '[.workflow_runs[]? | select((.status == "in_progress" or .status == "queued") and ((.id | tostring) != $self))] | length' 2>/dev/null || echo 0)
+                if [ "${OTHER_ACTIVE:-0}" -ge 1 ]; then
+                  echo "Successor shift confirmed active/queued (count=$OTHER_ACTIVE)"
+                  HANDOFF_CONFIRMED=1
+                elif [ "$HANDOFF_ATTEMPTS" -lt 5 ]; then
+                  HANDOFF_ATTEMPTS=$(( HANDOFF_ATTEMPTS + 1 ))
+                  echo "Dispatching successor shift for zero-downtime handoff (attempt $HANDOFF_ATTEMPTS/5)..."
+                  DISP_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+                    -H "Authorization: Bearer ${GH_PAT}" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/dispatches" \
+                    -d "$(jq -n \
+                      --arg mins "$RUN_MINS" \
+                      --arg lead "$HANDOFF_MINS" \
+                      --arg ghidra "$ENABLE_GHIDRA" \
+                      --arg bin "$DEFAULT_BINARY" \
+                      --arg rver "latest" \
+                      '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, enable_ghidra:$ghidra, default_binary:$bin, rea_version:$rver}}')" || echo "000")
+                  echo "Handoff dispatch HTTP status: $DISP_CODE"
+                else
+                  echo "Handoff dispatch exhausted 5 attempts (cron watchdog will cover)"
+                  HANDOFF_CONFIRMED=1
+                fi
               else
                 echo "GH_PAT not set -> cron watchdog will start successor shift"
+                HANDOFF_CONFIRMED=1
               fi
             fi
           done
           echo "Shift deadline reached"
 
       - name: Save warmed Ghidra project & decompile cache
-        if: always() && steps.rea_cache_restore.outputs.cache-hit != 'true'
+        if: always() && steps.rea_cache_restore.outcome == 'success' && steps.rea_cache_restore.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -736,7 +807,7 @@ jobs:
           WT="/tmp/mcp-live-wt"
           rm -rf "$WT"
           git -C "$GITHUB_WORKSPACE" worktree prune || true
-          git -C "$GITHUB_WORKSPACE" fetch origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || exit 0
+          git -C "$GITHUB_WORKSPACE" fetch --depth=1 origin "${LIVE_BRANCH}:refs/remotes/origin/${LIVE_BRANCH}" 2>/dev/null || exit 0
           git -C "$GITHUB_WORKSPACE" show-ref --verify --quiet "refs/remotes/origin/${LIVE_BRANCH}" || exit 0
           git -C "$GITHUB_WORKSPACE" worktree add -B "$LIVE_BRANCH" "$WT" "origin/${LIVE_BRANCH}" >/dev/null 2>&1 || exit 0
           CUR_RUN=$(jq -r '.run_id // empty' "$WT/mcp-live/connection.json" 2>/dev/null || true)
