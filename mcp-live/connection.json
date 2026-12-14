@@ -1,15 +1,7 @@
 {
-  "url": "https://byte-compilation-sheffield-controller.trycloudflare.com/mcp",
-  "health_url": "https://byte-compilation-sheffield-controller.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "49229508861",
-  "rea_agents_version": "7.1.0",
-  "rea_target_version": "7.1.0",
-  "rea_update_fallback": false,
-  "started_at": "2026-12-14T06:47:22Z",
-  "heartbeat_at": "2026-12-14T07:04:05Z",
-  "expires_at": "2026-12-14T12:12:22Z"
+  "updated": "2026-12-14T07:04:23Z"
 }
