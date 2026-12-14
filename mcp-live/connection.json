@@ -1,15 +1,15 @@
 {
-  "url": "https://earliest-ship-clinical-rider.trycloudflare.com/mcp",
-  "health_url": "https://earliest-ship-clinical-rider.trycloudflare.com/health",
+  "url": "https://allergy-ban-forward-checking.trycloudflare.com/mcp",
+  "health_url": "https://allergy-ban-forward-checking.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "49232154715",
+  "run_id": "49285126049",
   "rea_agents_version": "7.1.0",
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
-  "started_at": "2026-12-14T07:06:26Z",
-  "heartbeat_at": "2026-12-14T12:23:05Z",
-  "expires_at": "2026-12-14T12:31:26Z"
+  "started_at": "2026-12-14T12:24:38Z",
+  "heartbeat_at": "2026-12-14T12:25:31Z",
+  "expires_at": "2026-12-14T17:49:38Z"
 }
