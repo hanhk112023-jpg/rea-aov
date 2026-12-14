@@ -1,15 +1,15 @@
 {
-  "url": "https://wayne-also-recognised-reunion.trycloudflare.com/mcp",
-  "health_url": "https://wayne-also-recognised-reunion.trycloudflare.com/health",
+  "url": "https://cloudy-steady-seller-tuition.trycloudflare.com/mcp",
+  "health_url": "https://cloudy-steady-seller-tuition.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "49350545167",
+  "run_id": "49414542249",
   "rea_agents_version": "7.1.0",
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
-  "started_at": "2026-12-14T17:43:25Z",
-  "heartbeat_at": "2026-12-14T22:59:12Z",
-  "expires_at": "2026-12-14T23:08:25Z"
+  "started_at": "2026-12-14T23:02:38Z",
+  "heartbeat_at": "2026-12-14T23:03:23Z",
+  "expires_at": "2026-12-15T04:27:38Z"
 }
