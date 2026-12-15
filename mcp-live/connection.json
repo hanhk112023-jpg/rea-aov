@@ -1,15 +1,7 @@
 {
-  "url": "https://jackets-inherited-cologne-shorter.trycloudflare.com/mcp",
-  "health_url": "https://jackets-inherited-cologne-shorter.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "49461893601",
-  "rea_agents_version": "7.1.0",
-  "rea_target_version": "7.1.0",
-  "rea_update_fallback": false,
-  "started_at": "2026-12-15T04:19:24Z",
-  "heartbeat_at": "2026-12-15T08:29:25Z",
-  "expires_at": "2026-12-15T09:44:24Z"
+  "updated": "2026-12-15T08:33:24Z"
 }
