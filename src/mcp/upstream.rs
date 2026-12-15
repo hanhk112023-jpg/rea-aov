@@ -24,6 +24,8 @@ pub struct UpstreamStatus {
     pub server_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     pub cached_tools_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -34,6 +36,7 @@ struct UpstreamSession {
     server_name: Option<String>,
     server_version: Option<String>,
     protocol_version: Option<String>,
+    instructions: Option<String>,
     tools: Vec<Value>,
     last_opened_path: Option<PathBuf>,
 }
@@ -42,6 +45,7 @@ pub struct UpstreamMcpBridge {
     url: String,
     rea_bin: Option<PathBuf>,
     port: u16,
+    cwd: PathBuf,
     http: reqwest::Client,
     child: Mutex<Option<Child>>,
     session: Mutex<UpstreamSession>,
@@ -50,7 +54,12 @@ pub struct UpstreamMcpBridge {
 }
 
 impl UpstreamMcpBridge {
-    pub fn new(url: String, rea_bin: Option<PathBuf>, port: u16) -> Result<Self, ReaError> {
+    pub fn new(
+        url: String,
+        rea_bin: Option<PathBuf>,
+        port: u16,
+        cwd: PathBuf,
+    ) -> Result<Self, ReaError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
             .build()
@@ -59,6 +68,7 @@ impl UpstreamMcpBridge {
             url,
             rea_bin,
             port,
+            cwd,
             http,
             child: Mutex::new(None),
             session: Mutex::new(UpstreamSession {
@@ -66,6 +76,7 @@ impl UpstreamMcpBridge {
                 server_name: None,
                 server_version: None,
                 protocol_version: None,
+                instructions: None,
                 tools: Vec::new(),
                 last_opened_path: None,
             }),
@@ -110,6 +121,7 @@ impl UpstreamMcpBridge {
                 "--allowed-hosts",
                 "localhost",
             ])
+            .current_dir(&self.cwd)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -153,6 +165,7 @@ impl UpstreamMcpBridge {
             sess.server_name = None;
             sess.server_version = None;
             sess.protocol_version = None;
+            sess.instructions = None;
         }
         if self.rea_bin.is_some() {
             self.start_if_managed().await?;
@@ -182,6 +195,7 @@ impl UpstreamMcpBridge {
             server_name: sess.server_name.clone(),
             server_version: sess.server_version.clone(),
             protocol_version: sess.protocol_version.clone(),
+            instructions: sess.instructions.clone(),
             cached_tools_count: sess.tools.len(),
             last_error,
         }
@@ -273,6 +287,7 @@ impl UpstreamMcpBridge {
                         "--allowed-hosts",
                         "localhost",
                     ])
+                    .current_dir(&self.cwd)
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
@@ -324,6 +339,10 @@ impl UpstreamMcpBridge {
             .get("protocolVersion")
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
+        let instructions = init_result
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
 
         let sid = new_sid.unwrap_or_else(|| "default".to_string());
         let _ = self
@@ -348,6 +367,9 @@ impl UpstreamMcpBridge {
             if protocol_version.is_some() {
                 sess.protocol_version = protocol_version;
             }
+            if instructions.is_some() {
+                sess.instructions = instructions;
+            }
             sess.last_opened_path.clone()
         };
 
@@ -360,7 +382,7 @@ impl UpstreamMcpBridge {
                         json!({"name": "open_binary", "arguments": {"path": p.to_string_lossy()}}),
                     ),
                     false,
-                    Duration::from_secs(15),
+                    Duration::from_secs(300),
                 )
                 .await;
         }
@@ -405,11 +427,13 @@ impl UpstreamMcpBridge {
         self.refresh_tools().await.unwrap_or_default()
     }
 
+    pub async fn set_opened_path(&self, path: &Path) {
+        let mut sess = self.session.lock().await;
+        sess.last_opened_path = Some(path.to_path_buf());
+    }
+
     pub async fn sync_open_binary(&self, path: &Path) -> Option<Value> {
-        {
-            let mut sess = self.session.lock().await;
-            sess.last_opened_path = Some(path.to_path_buf());
-        }
+        self.set_opened_path(path).await;
         match self
             .forward_rpc(
                 "tools/call",
@@ -449,10 +473,17 @@ impl UpstreamMcpBridge {
             }
         };
 
+        let rpc_obj_ref = val.as_array().and_then(|a| a.first()).unwrap_or(&val);
+        let rpc_err_msg = rpc_obj_ref
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
         let needs_reinit = status == 404
             || val
                 .as_str()
-                .is_some_and(|s| s.contains("Session not found"));
+                .is_some_and(|s| s.contains("Session not found"))
+            || rpc_err_msg.contains("Session not found");
         let (final_status, final_val) = if needs_reinit {
             warn!("Upstream session evicted (HTTP {status}), re-initializing...");
             let new_sid = self.init_new_session().await?;

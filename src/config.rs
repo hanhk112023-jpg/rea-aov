@@ -30,6 +30,7 @@ pub struct ServerConfig {
     pub upstream_mcp_url: Option<String>,
     pub upstream_rea_bin: Option<PathBuf>,
     pub upstream_port: u16,
+    pub upstream_primary: bool,
     pub npm_registry_url: Option<String>,
 }
 
@@ -79,6 +80,10 @@ impl Default for ServerConfig {
             upstream_mcp_url,
             upstream_rea_bin,
             upstream_port: 8766,
+            upstream_primary: std::env::var("REA_UPSTREAM_PRIMARY")
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
             npm_registry_url,
         }
     }

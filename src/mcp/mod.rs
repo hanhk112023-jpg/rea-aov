@@ -80,9 +80,11 @@ impl McpServerState {
         let ghidra = Arc::new(GhidraManager::new(config.clone()));
         let binaries = BinaryRegistry::new();
 
-        if let Some(ref bin_path) = default_binary_canon {
-            if bin_path.exists() {
-                binaries.open(bin_path)?;
+        if !config.upstream_primary {
+            if let Some(ref bin_path) = default_binary_canon {
+                if bin_path.exists() {
+                    binaries.open(bin_path)?;
+                }
             }
         }
 
@@ -95,6 +97,7 @@ impl McpServerState {
                 url,
                 config.upstream_rea_bin.clone(),
                 config.upstream_port,
+                allowed_root_canon.clone(),
             )?))
         } else {
             None
@@ -209,9 +212,33 @@ impl McpServerState {
     }
 
     pub async fn merged_tools_list(&self) -> Vec<Value> {
-        let local = tools::tool_catalog();
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<Value> = Vec::new();
+
+        if self.config.upstream_primary {
+            if let Some(ref up) = self.upstream {
+                for tool in up.cached_or_fetch_tools().await {
+                    let name = tool
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !name.is_empty() && seen.insert(name) {
+                        out.push(tool);
+                    }
+                }
+            }
+            for spec in tools::cloud_helper_catalog() {
+                if seen.insert(spec.name.to_string()) {
+                    if let Ok(v) = serde_json::to_value(spec) {
+                        out.push(v);
+                    }
+                }
+            }
+            return out;
+        }
+
+        let local = tools::tool_catalog();
         for spec in local {
             seen.insert(spec.name.to_string());
             if let Ok(v) = serde_json::to_value(spec) {
@@ -276,25 +303,56 @@ impl McpServerState {
                     "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested_proto,
                     _ => "2025-03-26",
                 };
+                if let Some(ref up) = self.upstream {
+                    if self.config.upstream_primary {
+                        let _ = up.ensure_session().await;
+                    }
+                }
+                let up_status = if self.config.upstream_primary {
+                    match self.upstream {
+                        Some(ref up) => Some(up.status().await),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let capabilities = if self.upstream.is_some() {
                     json!({
                         "tools": { "listChanged": false },
                         "prompts": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false }
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "completions": {}
                     })
                 } else {
                     json!({
                         "tools": { "listChanged": false }
                     })
                 };
+                let server_info = if let Some(ref st) = up_status {
+                    json!({
+                        "name": st.server_name.clone().unwrap_or_else(|| "rea".to_string()),
+                        "version": st.server_version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+                    })
+                } else {
+                    json!({
+                        "name": "rea-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    })
+                };
+                let instructions = up_status
+                    .and_then(|st| st.instructions)
+                    .unwrap_or_else(|| {
+                        if self.config.upstream_primary {
+                            "Genuine morluto/rea (rea-agents) MCP server hosted behind rea-mcp cloud gateway (plus upload_binary, open_binary_url, update_rea cloud helpers).".to_string()
+                        } else {
+                            "Unified REA MCP Gateway: Rust fast static engine + persistent Ghidra 12.2 bridge + remote binary upload + full upstream morluto/rea (rea-agents) toolset.".to_string()
+                        }
+                    });
                 let result = json!({
                     "protocolVersion": proto,
                     "capabilities": capabilities,
-                    "serverInfo": {
-                        "name": "rea-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": "Unified REA MCP Gateway: Rust fast static engine + persistent Ghidra 12.2 bridge + remote binary upload + full upstream morluto/rea (rea-agents) toolset."
+                    "serverInfo": server_info,
+                    "instructions": instructions
                 });
                 Ok((sid, Some(JsonRpcResponse::ok(req.id, result))))
             }
@@ -318,7 +376,9 @@ impl McpServerState {
             | "prompts/get"
             | "resources/list"
             | "resources/read"
-            | "resources/templates/list" => {
+            | "resources/templates/list"
+            | "completion/complete"
+            | "logging/setLevel" => {
                 let sid = self.get_or_ensure_session(session_id)?;
                 if let Some(ref up) = self.upstream {
                     match up

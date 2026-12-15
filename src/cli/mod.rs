@@ -78,6 +78,8 @@ pub enum Commands {
         upstream_rea_bin: Option<PathBuf>,
         #[arg(long, default_value_t = 8766, env = "UPSTREAM_PORT")]
         upstream_port: u16,
+        #[arg(long, default_value_t = false, env = "REA_UPSTREAM_PRIMARY")]
+        upstream_primary: bool,
     },
 
     /// Talk to a running Streamable HTTP MCP server
@@ -214,6 +216,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             upstream_mcp_url,
             upstream_rea_bin,
             upstream_port,
+            upstream_primary,
         } => {
             let defaults = ServerConfig::default();
             let resolved_cache_dir = cache_dir.unwrap_or(defaults.cache_dir);
@@ -250,6 +253,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
                 upstream_mcp_url: upstream_mcp_url.or(defaults.upstream_mcp_url),
                 upstream_rea_bin: upstream_rea_bin.or(defaults.upstream_rea_bin),
                 upstream_port,
+                upstream_primary: upstream_primary || defaults.upstream_primary,
                 npm_registry_url: defaults.npm_registry_url,
             };
 

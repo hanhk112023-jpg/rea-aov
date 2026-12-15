@@ -1,16 +1,16 @@
-name: Decompile Auto-Update Check
+name: REA Auto-Update Check
 
 on:
   schedule:
     - cron: "15 */6 * * *"
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Target 1llu50ry/Decompile branch, tag, or commit SHA (default: main)"
+      version:
+        description: "Target morluto/rea (rea-agents) npm version or dist-tag (e.g. latest, 7.1.0)"
         required: false
-        default: "main"
+        default: "latest"
       force_rollout:
-        description: "Trigger 24/7 rollout even if commit already matches"
+        description: "Trigger REA MCP 24/7 rollout even if version already matches"
         required: false
         default: "false"
         type: choice
@@ -25,82 +25,111 @@ permissions:
 jobs:
   check_and_update:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
-      DECOMPILE_AUTO_UPDATE: ${{ vars.DECOMPILE_AUTO_UPDATE }}
+      REA_AUTO_UPDATE: ${{ vars.REA_AUTO_UPDATE }}
     steps:
-      - name: Check 1llu50ry/Decompile upstream commit vs live deployment
+      - name: Check npm latest vs live morluto/rea (rea-agents) version
         id: check
         shell: bash
         env:
-          REQ_REF: ${{ inputs.ref || 'main' }}
+          REQ_VER: ${{ inputs.version || 'latest' }}
           FORCE_ROLLOUT: ${{ inputs.force_rollout || 'false' }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "${DECOMPILE_AUTO_UPDATE:-true}" = "false" ]; then
-            echo "DECOMPILE_AUTO_UPDATE=false -> skipping scheduled check"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${REA_AUTO_UPDATE:-true}" = "false" ]; then
+            echo "REA_AUTO_UPDATE=false -> skipping scheduled update check"
             echo "needs_rollout=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          SPEC="${REQ_REF:-main}"
-          if ! [[ "$SPEC" =~ ^[0-9A-Za-z._/-]{1,80}$ ]]; then
-            echo "::error::Invalid 1llu50ry/Decompile ref: $SPEC"
+          SPEC="${REQ_VER:-latest}"
+          if ! [[ "$SPEC" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid rea-agents version specifier: $SPEC"
             exit 1
           fi
 
-          COMMIT_JSON=$(curl -sf --max-time 20 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/1llu50ry/Decompile/commits/${SPEC}")
-          FULL_SHA=$(echo "$COMMIT_JSON" | jq -r '.sha // empty')
-          if ! [[ "$FULL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Failed to resolve valid commit SHA for 1llu50ry/Decompile@${SPEC}"
+          NPM_JSON=$(curl -sf --max-time 20 "https://registry.npmjs.org/rea-agents/${SPEC}")
+          TARGET_VER=$(echo "$NPM_JSON" | jq -r '.version // empty')
+          NODE_ENG=$(echo "$NPM_JSON" | jq -r '.engines.node // empty')
+          if ! [[ "$TARGET_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Failed to parse valid target version from npm response"
             exit 1
           fi
-          TARGET_SHA="${FULL_SHA:0:12}"
-          COMMIT_MSG=$(echo "$COMMIT_JSON" | jq -r '.commit.message | split("\n")[0]')
 
           CONN_RAW=$(curl -sf \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/mcp-live/connection.json?ref=mcp-live" || true)
-          LIVE_COMMIT=""
-          LIVE_TARGET=""
           LIVE_SERVICE=""
+          LIVE_VER=""
+          LIVE_TARGET=""
           if [ -n "$CONN_RAW" ]; then
             LIVE_SERVICE=$(echo "$CONN_RAW" | jq -r '.service // empty' 2>/dev/null || true)
-            LIVE_COMMIT=$(echo "$CONN_RAW" | jq -r '.decompile_commit // empty' 2>/dev/null || true)
-            LIVE_TARGET=$(echo "$CONN_RAW" | jq -r '.decompile_target_commit // .decompile_commit // empty' 2>/dev/null || true)
+            LIVE_VER=$(echo "$CONN_RAW" | jq -r '.rea_agents_version // empty' 2>/dev/null || true)
+            LIVE_TARGET=$(echo "$CONN_RAW" | jq -r '.rea_target_version // .rea_agents_version // empty' 2>/dev/null || true)
           fi
 
-          echo "Upstream 1llu50ry/Decompile@${SPEC}: ${TARGET_SHA} (${COMMIT_MSG})"
-          echo "Live service=${LIVE_SERVICE:-none} commit=${LIVE_COMMIT:-none} target=${LIVE_TARGET:-none}"
+          echo "npm target version: $TARGET_VER (engines.node=$NODE_ENG)"
+          echo "live service=${LIVE_SERVICE:-none} version=${LIVE_VER:-none} target=${LIVE_TARGET:-none}"
 
           NEEDS_ROLLOUT="false"
-          if [ "$FORCE_ROLLOUT" = "true" ] || [ "$LIVE_SERVICE" != "1llu50ry/Decompile" ] || [ "$LIVE_TARGET" != "$TARGET_SHA" ] || [ "$LIVE_COMMIT" != "$TARGET_SHA" ]; then
+          if [ "$FORCE_ROLLOUT" = "true" ] || [ "$LIVE_SERVICE" != "morluto/rea" ] || [ -z "$LIVE_TARGET" ] || [ "$LIVE_TARGET" != "$TARGET_VER" ] || [ "$LIVE_VER" != "$TARGET_VER" ]; then
             NEEDS_ROLLOUT="true"
           fi
 
-          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-          echo "target_ref=$SPEC" >> "$GITHUB_OUTPUT"
+          echo "target_version=$TARGET_VER" >> "$GITHUB_OUTPUT"
+          echo "live_version=${LIVE_VER:-none}" >> "$GITHUB_OUTPUT"
           echo "needs_rollout=$NEEDS_ROLLOUT" >> "$GITHUB_OUTPUT"
 
           {
-            echo "### 1llu50ry/Decompile Auto-Update Check"
-            echo "- **Target**: \`1llu50ry/Decompile@${SPEC}\` (\`${TARGET_SHA}\`: ${COMMIT_MSG})"
-            echo "- **Live**: service=\`${LIVE_SERVICE:-none}\`, commit=\`${LIVE_COMMIT:-none}\`"
+            echo "### morluto/rea (rea-agents) Auto-Update Check"
+            echo "- **Target npm version**: \`$TARGET_VER\` (node: \`${NODE_ENG:-n/a}\`)"
+            echo "- **Live deployment**: service=\`${LIVE_SERVICE:-none}\`, version=\`${LIVE_VER:-none}\`"
             echo "- **Needs rollout**: \`$NEEDS_ROLLOUT\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Trigger zero-downtime 24/7 rollout
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.needs_rollout == 'true'
+        with:
+          node-version: "24.x"
+
+      - name: Stage & smoke-test rea-agents@${{ steps.check.outputs.target_version }}
+        if: steps.check.outputs.needs_rollout == 'true'
+        id: verify
+        shell: bash
+        env:
+          TARGET_VER: ${{ steps.check.outputs.target_version }}
+        run: |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/rea-tool"
+          rm -rf "$PREFIX"
+          mkdir -p "$PREFIX"
+          npm install --prefix "$PREFIX" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@${TARGET_VER}"
+          DOC=$("$PREFIX/node_modules/.bin/rea" mcp doctor --json)
+          echo "$DOC"
+          echo "$DOC" | jq -e '.healthy == true' >/dev/null
+          INSTALLED=$(jq -r '.version // empty' "$PREFIX/node_modules/rea-agents/package.json")
+          echo "version=$INSTALLED" >> "$GITHUB_OUTPUT"
+          {
+            echo "- **MCP Doctor check**: PASSED (\`$INSTALLED\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save pre-warmed rea-agents cache
+        if: steps.check.outputs.needs_rollout == 'true' && steps.verify.outputs.version != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v2-rea-agents-${{ steps.verify.outputs.version }}-linux-x64
+
+      - name: Trigger zero-downtime REA MCP 24/7 rollout
         if: steps.check.outputs.needs_rollout == 'true'
         shell: bash
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-          TARGET_REF: ${{ steps.check.outputs.target_ref }}
-          TARGET_SHA: ${{ steps.check.outputs.target_sha }}
+          TARGET_VER: ${{ steps.verify.outputs.version || steps.check.outputs.target_version }}
         run: |
           set -euo pipefail
           if [ -n "${GH_PAT:-}" ]; then
@@ -108,10 +137,10 @@ jobs:
               -H "Authorization: Bearer ${GH_PAT}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/rea-mcp.yml/dispatches" \
-              -d "$(jq -n --arg ref "$TARGET_REF" '{ref:"main", inputs:{action:"start", decompile_ref:$ref}}')"
-            echo "Dispatched REA MCP 24/7 rollout for 1llu50ry/Decompile@${TARGET_REF} ($TARGET_SHA)"
-            echo "- **Rollout**: Dispatched \`rea-mcp.yml\` with \`decompile_ref=$TARGET_REF\`" >> "$GITHUB_STEP_SUMMARY"
+              -d "$(jq -n --arg ver "$TARGET_VER" '{ref:"main", inputs:{action:"start", rea_version:$ver}}')"
+            echo "Dispatched REA MCP 24/7 rollout for rea-agents@$TARGET_VER"
+            echo "- **Rollout**: Dispatched \`rea-mcp.yml\` with \`rea_version=$TARGET_VER\`" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "GH_PAT not set -> 15-min watchdog will roll out $TARGET_SHA on next tick"
+            echo "GH_PAT not set -> verified package is cached and 15-min watchdog will roll out rea-agents@$TARGET_VER on next tick"
             echo "- **Rollout**: Deferred to 15-min \`watchdog\` cron (\`GH_PAT\` not set)" >> "$GITHUB_STEP_SUMMARY"
           fi

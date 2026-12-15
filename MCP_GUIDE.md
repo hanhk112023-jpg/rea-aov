@@ -1,111 +1,174 @@
-# Hướng dẫn sử dụng MCP `1llu50ry/Decompile` (Chạy 24/7)
+# Hướng dẫn sử dụng `morluto/rea` MCP 24/7 (Endpoints, Công cụ, Providers & Prompts)
 
-Server MCP trên GitHub Actions hiện chạy **duy nhất `1llu50ry/Decompile`** trong Docker container được bảo mật, tự động cập nhật theo nhánh `main` của `1llu50ry/Decompile` và nối ca 24/7 không gián đoạn.
+Server chạy **bản gốc [`morluto/rea`](https://github.com/morluto/rea) (`rea-agents`)** đằng sau cổng chuyển tiếp `rea-mcp` (`--upstream-primary`) kèm đầy đủ RE providers chính thức trên Ubuntu 24.04 & Node 24.x. Tài liệu này tập trung hoàn toàn vào **endpoints, cách kết nối, danh sách công cụ/providers, prompts & completions** để dùng ngay.
 
 ---
 
-## 1. Endpoints đang chạy (Streamable HTTP)
+## 1. Endpoints & Kết nối Client
 
-### 1.1. Lấy URL sống hiện tại
-
-Mỗi ca chạy ghi URL mới nhất vào `mcp-live/connection.json` trên nhánh `mcp-live`:
+### 1.1. Lấy URL sống mới nhất từ `mcp-live`
 
 ```bash
-curl -sf https://raw.githubusercontent.com/hanhk112023-jpg/rea-aov/mcp-live/mcp-live/connection.json | jq '{service, url, health_url, dashboard_url, ready, decompile_commit, expires_at}'
+curl -sf https://raw.githubusercontent.com/hanhk112023-jpg/rea-aov/mcp-live/mcp-live/connection.json \
+  | jq '{service, url, health_url, ready, rea_agents_version, tools_count, expires_at}'
 ```
-*(Nếu repo đặt Private, gọi GitHub Contents API với header PAT tới `https://api.github.com/repos/hanhk112023-jpg/rea-aov/contents/mcp-live/connection.json?ref=mcp-live` kèm `Accept: application/vnd.github.raw+json`.)*
 
-### 1.2. Bảng HTTP Endpoints
+*(Nếu repo Private, đọc qua GitHub Contents API với PAT: `https://api.github.com/repos/hanhk112023-jpg/rea-aov/contents/mcp-live/connection.json?ref=mcp-live` + header `Accept: application/vnd.github.raw+json`.)*
+
+### 1.2. Các HTTP / MCP Endpoints
 
 | Method & Path | Chức năng | Ghi chú |
 |---|---|---|
-| `POST /mcp` | Endpoint JSON-RPC 2.0 chính của MCP | Hỗ trợ `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`. Quản lý phiên qua header `Mcp-Session-Id`. |
-| `GET /healthz` | Kiểm tra trạng thái container | Luôn mở, trả về `{status: "ok", pid, uptime, version, auth}`. |
-| `GET /metrics` | Prometheus metrics | Thống kê RSS, heap, số HTTP session, counter từng tool (yêu cầu Bearer token nếu bật `MCP_AUTH_TOKEN`). |
-| `GET /dashboard` & `/_dashboard.json` | Bảng điều khiển observability & JSON live | Xem nhanh trạng thái request & tool metrics. |
+| `POST /mcp` | Endpoint JSON-RPC 2.0 Streamable HTTP chính | Proxy 1:1 tới `morluto/rea` (`serverInfo.name = "rea"`), hỗ trợ `initialize`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`, `resources/templates/list`, `completion/complete`, `logging/setLevel`. Tự bật **Adaptive SSE Keepalive**: lệnh nhanh `< 20s` trả JSON bình thường; lệnh nặng `> 20s` (VD Ghidra/JADX cold open) tự chuyển sang SSE phát `: keepalive` mỗi 15s nếu client gửi `Accept: ... text/event-stream` để không bao giờ bị lỗi Cloudflare 524. |
+| `GET /mcp` | Probe trạng thái hoặc giữ SSE stream | Không gửi `Accept: text/event-stream` sẽ trả JSON probe; có header SSE sẽ mở luồng keepalive. |
+| `DELETE /mcp` | Đóng phiên client | Truyền header `Mcp-Session-Id`. |
+| `GET /health` | Trạng thái gateway + upstream `morluto/rea` | Hiển thị `upstream.server_name`, `upstream.server_version`, `upstream.process_running`, `upstream.cached_tools_count`, `active_sessions`. |
+| `GET /metrics` | Thống kê số request / lỗi / session | JSON metrics. |
 
----
-
-## 2. Kết nối từ MCP Client hoặc `curl`
+### 1.3. Kết nối nhanh với AI Client + Skill đồng hành
 
 * **Claude Code CLI:**
   ```bash
-  claude mcp add --transport http decompile https://YOUR_LIVE_URL/mcp
-  # Nếu có bật MCP_AUTH_TOKEN: thêm --header "Authorization: Bearer YOUR_TOKEN"
+  claude mcp add --transport http rea https://YOUR_LIVE_URL/mcp
+  # Nếu server có MCP_AUTH_TOKEN:
+  # claude mcp add --transport http rea https://YOUR_LIVE_URL/mcp --header "Authorization: Bearer YOUR_TOKEN"
   ```
-* **Cursor / Windsurf / Claude Desktop / Client Streamable HTTP:**
+* **Cursor / Windsurf / Claude Desktop (`mcpServers`):**
   ```json
   {
     "mcpServers": {
-      "decompile": {
+      "rea": {
         "type": "streamable-http",
         "url": "https://YOUR_LIVE_URL/mcp"
       }
     }
   }
   ```
-  *(Nếu `auth_required: true`, thêm `"headers": { "Authorization": "Bearer YOUR_TOKEN" }`.)*
-
-* **Gọi trực tiếp bằng `curl` (JSON-RPC 2.0):**
+* **Cài đặt Skill chính thức của `morluto/rea` trên máy client (khuyên dùng để AI biết quy trình Evidence chuẩn):**
   ```bash
-  MCP="https://YOUR_LIVE_URL/mcp"
-
-  # 1. Initialize & lấy Mcp-Session-Id
-  SID=$(curl -sD - -o /dev/null \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
-    "$MCP" | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r')
-
-  # 2. Xác nhận initialized
-  curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
-    -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$MCP" >/dev/null
-
-  # 3. Gọi tool (ví dụ triage /samples/AWSS3; Streamable HTTP trả về SSE `data: ...`)
-  curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
-    -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_binary","arguments":{"path":"/samples/AWSS3"}}}' \
-    "$MCP" | sed -n 's/^data: //p' | jq .
-
-  # 4. Decompile mã giả C thật bằng r2ghidra (`pdg`) trên /samples/AWSS3 tại địa chỉ 0xc304
-  curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
-    -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"r2_decompile","arguments":{"path":"/samples/AWSS3","addr":"0xc304"}}}' \
-    "$MCP" | sed -n 's/^data: //p' | jq -r '.result.content[0].text'
+  npx skills add morluto/rea --skill reverse-engineer-anything
   ```
 
----
+### 1.4. Gọi nhanh bằng `curl`
 
-## 3. Các nhóm Công cụ, Prompts & Resources chính
+```bash
+MCP="https://YOUR_LIVE_URL/mcp"
 
-### 3.1. Dịch ngược & Decompile chuyên sâu (`radare2` + `r2ghidra` + `gdb` + `lldb`)
-48 tool CLI hoạt động trực tiếp trong container (hỗ trợ ARM64, x86-64, Mach-O, ELF, PE):
-* **`radare2` + `r2ghidra` (20 tools):** `r2_decompile` *(dùng plugin Ghidra `pdg` sinh mã giả C thật, tự fallback sang `pdc`)*, `r2_disasm`, `r2_functions`, `r2_classes`, `r2_strings`, `r2_imports`, `r2_sections`, `r2_syms`, `r2_libs`, `r2_relocs`, `r2_graph_fn`, `r2_search_pattern`, `r2_entropy_sections`, `r2_crypto_signatures`, `r2_hooks`, `r2_asm`, `r2_memdump`, `r2_info`, `r2_version`, `r2_cmd`
-* **`gdb` (13 tools):** `gdb_version`, `gdb_info`, `gdb_disasm`, `gdb_session_open`, `gdb_session_cmd`, `gdb_breakpoint`, `gdb_step`, `gdb_continue`, `gdb_registers`, `gdb_memory`, `gdb_backtrace`, `gdb_session_close`, `gdb_sessions`
-* **`lldb` (15 tools):** `lldb_version`, `lldb_image_list`, `lldb_symbols`, `lldb_disasm`, `lldb_run_script`, `lldb_session_open`, `lldb_session_cmd`, `lldb_breakpoint`, `lldb_step`, `lldb_continue`, `lldb_registers`, `lldb_memory`, `lldb_backtrace`, `lldb_session_close`, `lldb_sessions`
+# 1. Initialize & lấy Mcp-Session-Id (cổng multiplexer hỗ trợ nhiều client cùng lúc)
+SID=$(curl -sD - -o /dev/null \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
+  "$MCP" | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r')
 
-### 3.2. Phân tích nhị phân & Format tĩnh (chạy trực tiếp bằng Node/TypeScript)
-* **Triage tổng hợp & So sánh:** `analyze_binary`, `file_summary`, `file_identify`, `compare_binaries`, `pe_debug_dir`, `bindiff`
-* **Parser đa định dạng:** `pe_parse`, `macho_parse`, `elf_parse`, `dex_parse`, `wasm_parse`, `pyinstaller_toc`, `har_summary`, `sqlite_inspect`, `elf_notes`, `ips_parse`, `dotnet`/`il2cpp`/`asar`/`gguf`/`go`/`pdb`/`dwarf`
-* **Quét chữ ký, entropy, packer, shellcode & crypto:** `aob_scan`, `signature_make`, `entropy_scan`, `string_extract`, `hash_identify`, `upx_detect`, `upx_unpack`, `shellcode_scan`, `shellcode_xor_decode`, `dllhijack_scan`
+# 2. Xác nhận initialized
+curl -sf -H "Content-Type: application/json" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$MCP"
 
-### 3.3. Kho tri thức 6.000+ Skills (SQLite FTS5)
-* **Tìm kiếm tài liệu kỹ thuật chính trên server:** `db_search` *(FTS5 + BM25 trực tiếp trên `db/skills.db`)*, `db_stats`, `search_skills`, `read_skill`, `list_skills`, `skill_stats`, `search_by_engine`, `search_by_game` *(lưu ý: `bm25_search` / `grep_sources` dùng cho thư mục `skills/` thô khi chạy local)*
-* **Phân tích offset & bảo mật chống phân tích:** `find_offset`, `extract_offsets`, `export_offsets`, `offset_diff`, `offset_merge`, `sig_validate_cross_build`, `ac_risk_report`, `research_technique`
-
-### 3.4. Hub kết nối & Điều phối nhiều Agent (Agent Mesh)
-* **MCP Hub:** `hub_connect` *(trên server công khai chỉ cho phép HTTP/HTTPS ngoài localhost)*, `hub_call`, `hub_consensus_call`, `hub_list`, `hub_disconnect`, `smart_decompile`
-* **Agent Mesh:** `mesh_agent_register`, `mesh_send`, `mesh_read`, `mesh_task_create`, `mesh_task_update`, `mesh_task_vote`, `mesh_kb_set`, `mesh_kb_get`, `mesh_lock_acquire`
-
-### 3.5. Prompts & Workflows mẫu
-Lấy danh sách qua `prompts/list` và lấy nội dung qua `prompts/get` (hoặc chọn trực tiếp trong MCP Client): tiêu biểu `reverse-binary`, `analyze-cheat`, `find-bypass`, `compare-projects`, `write-driver`, `write-injector`, `bypass-battleye`, `bypass-eac`, `bypass-vanguard`, `spoof-hardware`, cùng resource/guidance tích hợp (`library-stats`, `get_agent_briefing`).
+# 3. Kiểm tra danh sách tool thực tế
+curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$MCP" | jq '.result.tools | length'
+```
 
 ---
 
-## 4. Lưu ý bảo mật, Sandbox & Multi-session trên server public 24/7
+## 2. Bộ Providers & Công cụ chính thức đang chạy
 
-* **Hỗ trợ nhiều phiên đồng thời:** Server HTTP hỗ trợ nhiều client/session kết nối cùng lúc thông qua header `Mcp-Session-Id` (session không hợp lệ hoặc đã đóng sẽ trả HTTP `404`).
-* **Giới hạn đọc file (`MCP_FS_ALLOW=/samples`):** Thư mục `bin/` của repo (gồm `/samples/AWSS3`) được gắn read-only vào `/samples` trong container; toàn bộ tool đọc file (bao gồm `file_summary`, `analyze_binary`, `pe_parse`, `offset_diff`, `r2_*`, `gdb_*`, `lldb_*`) đều bị chặn ngoài `/samples`.
-* **Chế độ cứng hóa công khai (`MCP_CODE_HARNESS=0`):**
-  * Tắt tool thực thi JS `run` và chặn các tool thực thi lệnh host / xuất file local / SSRF (`install_re_backend`, `launch_re_backend`, `ida_run_script`, `ghidra_run_script`, `fakepdb_run`, `re_http_call`, `memory_export`, `training_jsonl_export`, và `hub_connect` chế độ `stdio`/localhost).
-  * `radare2` chạy mặc định với `cfg.sandbox=true` (`cfg.sandbox.grain=disk`), đồng thời lớp kiểm tra MCP chặn mọi shell escape (`!`, backtick, `$(...)`), lệnh ghi/chỉnh file trong `r2_cmd`, cờ `allowUnsafe: true`, `attachPid`, và lệnh nguy hiểm trong `gdb_*`/`lldb_*`.
-* **Rate limit & Container không root:** Bật `MCP_RATE_LIMIT_PER_USER=1` (`30` req/giây theo token/IP), chạy container không root (`--cap-drop=ALL`, `no-new-privileges`, `pids-limit=256`, RAM giới hạn `6G`).
-* **Bảo vệ `/mcp`:** Nếu đặt Secret `MCP_AUTH_TOKEN`, toàn bộ `/mcp` và `/metrics` bắt buộc phải có `Authorization: Bearer <token>`; riêng `/healthz` luôn mở.
+Không bị che (shadow) bất kỳ tool lõi nào — toàn bộ schema, mô tả, Evidence URI (`rea://evidence/{evidence_id}`) và logic phân tích đều đến trực tiếp từ **`morluto/rea` (`rea-agents`)**:
+
+### 2.1. RE Providers đã cài đặt sẵn trên Ubuntu 24.04 Runner
+
+| Nhóm mục tiêu | Tool / Provider | Ghi chú vận hành |
+|---|---|---|
+| **Native Deep Decompiler** | **JDK 25 + Ghidra 12.2** (`REA_GHIDRA_CHECKPOINT_DIR`) | Là decompiler mặc định duy nhất nên `provider_id: "auto"` chọn thẳng Ghidra 12.2 (không xung đột `ambiguous`), tự động lưu `.gzf` checkpoint. |
+| **Native Fast / Multi-arch** | **Rizin 0.9.1**, **`binutils-multiarch` (`objdump`/`readelf`/`strings`)**, **GDB**, **YARA 4.x**, **pwntools** | Disasm, headers, symbol/string, khớp YARA signature, tiện ích ELF/PE/Mach-O đa kiến trúc. |
+| **Android / APK / DEX** | **JADX `0.8.0` headless MCP JAR**, **Apktool**, **ADB** | Decompile DEX/APK thành Java (`jadx`), giải mã manifest/resources/smali (`apktool`), dựng `project_android_application_graph`. |
+| **WebAssembly** | **WABT `1.0.42`** (`wasm-validate`, `wasm-objdump`, `wasm2wat`) | Kiểm tra, bóc section và disassemble `.wasm`. |
+| **JavaScript / Web / Electron** | **Wakaru `1.14.0`** + phân tích tĩnh AST / Electron Fuses | Debundle/decompile webpack/minified JS (`wakaru`), `inspect_electron_fuses`, `trace_javascript_semantics`. |
+| **Network, Packet & Signals** | **tshark**, **capinfos**, **mitmproxy `12.3.1` (`mitmdump`)**, **sigrok-cli** | Đọc `.pcap`/`.pcapng`, flow mitmproxy, bản ghi logic analyzer / signal (`sigrok`). |
+| **SQLite / IL2CPP / EVM** | **Node `24.x` (`DatabaseSync` `limits`)**, phân tích .NET / Unity IL2CPP & EVM | `inspect_sqlite_database`, `inspect_il2cpp_metadata`, `inspect_managed_artifact`, `inspect_evm_interface`. |
+
+> **Giới hạn OS / phần cứng (hành vi chuẩn của `morluto/rea`):**
+> * Khoảng 10 tool chuyên macOS/Xcode (`inspect_macho`, `inspect_plist`, `inspect_signature`, `demangle_swift`, `list_architectures`, `inspect_asset_catalog`…) hoặc Windows-only (`sample_windows_process`) / GUI desktop trên Linux runner trả về `unsupported_host`; hãy dùng Ghidra 12.2 / Rizin / `objdump` (multiarch) thay thế khi phân tích Mach-O/iOS trên server Linux này.
+> * Các tool dynamic cần thiết bị gắn trực tiếp (`adb`, `frida`) chỉ hoạt động khi có target/emulator tương ứng.
+
+### 2.2. Cloud Helper Tools (chỉ 3 tool cổng từ xa)
+
+| Tool | Tham số chính | Mục đích |
+|---|---|---|
+| `upload_binary` | `filename`*, `content_base64`*, `open` (`true`) | Upload binary/APK/WASM/DB/JS/pcap tối đa 200 MB lên server và tự gọi `open_binary` của `morluto/rea`. |
+| `open_binary_url` | `url`*, `filename` | Server tự tải file qua HTTP/HTTPS về workspace rồi mở bằng `open_binary` của `morluto/rea`. |
+| `update_rea` | `version` (`"latest"`), `check_only` (`false`) | Kiểm tra bản `rea-agents` mới trên npm hoặc nâng cấp + `rea mcp doctor` + hot-reload tại chỗ. |
+
+### 2.3. Các tool chủ lực của `morluto/rea` hay dùng
+
+* **Mở & Khám phá:** `open_binary`, `binary_session`, `guided_workflows`, `search_guidance`, `read_guidance_section`
+* **Native & Ghidra 12.2 / Rizin:** `list_procedures`, `procedure_pseudo_code`, `procedure_disassembly`, `analyze_function`, `batch_decompile`, `annotate_native_function`, `define_native_data_types`, `xrefs_to`, `search_strings`, `resolve_native_call_targets`, `trace_native_values`, `build_call_path`, `inspect_address_context`, `get_objc_classes`, `get_objc_protocols`, `analyze_swift_types`, `execute_rizin_command`, `inspect_with_objdump`, `list_objdump_architectures`, `inspect_yara_matches`
+* **Android / JS / SQLite / WASM / Data:** `inspect_android_package` / JADX / Apktool tools, `project_android_application_graph`, `analyze_javascript_application`, `analyze_web_bundle`, `inspect_electron_fuses`, `inspect_sqlite_database`, `inspect_il2cpp_metadata`, `inspect_evm_interface`
+* **So sánh & Evidence:** `compare_artifacts`, `compare_functions`, `compare_application_versions`, `verify_reconstruction`, `list_unknowns`, `record_unknown`, `update_unknown`, `get_evidence_bundle`, `export_evidence_bundle`, `inspect_analysis_view`
+
+---
+
+## 3. Prompts, Autocompletion (`completion/complete`) & Evidence Resources
+
+### 3.1. 6 MCP Prompts chính thức của `morluto/rea`
+
+*(Trong AI client hỗ trợ MCP prompts, chọn trực tiếp từ prompt menu hoặc gọi `prompts/list` / `prompts/get`.)*
+
+| Prompt | Tham số bắt buộc (`*`) & tùy chọn | Công dụng |
+|---|---|---|
+| `investigate_feature` | **`feature`**`*`, `target_path`, `document`, `procedure`, `provider_id` | Điều tra toàn bộ một tính năng xuyên symbol, string, call path và Evidence. |
+| `compare_application_versions` | **`left_target_path`**`*`, **`right_target_path`**`*`, `left_manifest_id`, `right_manifest_id`, `focus_occurrence_id` | Đối chiếu khác biệt hành vi giữa 2 phiên bản binary/app. |
+| `verify_reconstruction` | **`reconstruction_goal`**`*`, `comparison_evidence_id`, `provider_id` | Kiểm chứng mã/mô tả tái dựng so với Evidence thực tế. |
+| `trace_crash` | **`crash_signal`**`*`, `target_path`, `document`, `procedure`, `capture_evidence_id` | Truy vết nguyên nhân crash từ crash signal, call graph và capture. |
+| `audit_residual_unknowns` | **`audit_scope`**`*`, `unknown_id`, `evidence_id` | Kiểm toán các điểm chưa chắc chắn trước khi chốt báo cáo. |
+| `prepare_bounded_process_capture` | **`behavior_question`**`*`, **`executable`**`*`, **`working_directory`**`*`, `prior_capture_evidence_id` | Lập kế hoạch quan sát/capture tiến trình có điều kiện dừng rõ ràng. |
+
+### 3.2. Gọi Prompt, Autocomplete & Đọc Evidence qua JSON-RPC
+
+```bash
+# 1. Lấy danh sách 6 prompts
+curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":10,"method":"prompts/list","params":{}}' "$MCP" | jq .
+
+# 2. Autocomplete giá trị tham số prompt (completion/complete)
+curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":11,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"investigate_feature"},"argument":{"name":"provider_id","value":"g"}}}' \
+  "$MCP" | jq .
+
+# 3. Render nội dung prompt investigate_feature
+curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"investigate_feature","arguments":{"feature":"verify_secret"}}}' \
+  "$MCP" | jq .
+
+# 4. Đọc Evidence record từ resource URI rea://evidence/{evidence_id}
+curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"rea://evidence/ev_example"}}' "$MCP" | jq .
+```
+
+*(Hoặc gọi trực tiếp tool `guided_workflows` qua `tools/call` nếu client không hỗ trợ UI chọn MCP Prompts.)*
+
+---
+
+## 4. Ví dụ JSON gọi Tool thực tế
+
+* **Upload binary & mở trực tiếp qua `morluto/rea` (`upload_binary`):**
+  ```json
+  { "filename": "sample.bin", "content_base64": "<BASE64>", "open": true }
+  ```
+* **Mở file sẵn trong workspace bằng Ghidra 12.2 (`open_binary`):**
+  ```json
+  { "path": "bin/AWSS3", "provider_id": "auto" }
+  ```
+* **Decompile hàm ra mã giả C (`procedure_pseudo_code` / `analyze_function`):**
+  ```json
+  { "procedure": "0xc304", "detail": "complete" }
+  ```
+* **Chạy lệnh Rizin nhanh trên binary (`execute_rizin_command`):**
+  ```json
+  { "path": "bin/AWSS3", "command": "iI" }
+  ```
+* **Kiểm tra phiên bản `morluto/rea` mới trên npm (`update_rea`):**
+  ```json
+  { "check_only": true }
+  ```

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "start or stop the 24/7 rolling 1llu50ry/Decompile MCP server"
+        description: "start or stop the 24/7 rolling morluto/rea MCP server"
         required: false
         default: "start"
         type: choice
@@ -19,10 +19,10 @@ on:
         description: "Minutes before deadline to trigger successor shift"
         required: false
         default: "10"
-      decompile_ref:
-        description: "1llu50ry/Decompile branch, tag, or commit SHA"
+      rea_version:
+        description: "morluto/rea (rea-agents) npm version or dist-tag (latest, 7.1.0, ...)"
         required: false
-        default: "main"
+        default: "latest"
   schedule:
     - cron: "7,22,37,52 * * * *"
 
@@ -37,9 +37,7 @@ jobs:
       should_start: ${{ steps.check.outputs.should_start }}
       run_minutes: ${{ steps.check.outputs.run_minutes }}
       handoff_lead_minutes: ${{ steps.check.outputs.handoff_lead_minutes }}
-      decompile_ref: ${{ steps.check.outputs.decompile_ref }}
-      decompile_fetch_ref: ${{ steps.check.outputs.decompile_fetch_ref }}
-      decompile_sha: ${{ steps.check.outputs.decompile_sha }}
+      rea_version: ${{ steps.check.outputs.rea_version }}
       update_rollout: ${{ steps.check.outputs.update_rollout }}
       supersede_run_ids: ${{ steps.check.outputs.supersede_run_ids }}
     steps:
@@ -48,43 +46,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
           MCP_ENABLED: ${{ vars.MCP_247_ENABLED }}
-          DECOMPILE_AUTO_UPDATE: ${{ vars.DECOMPILE_AUTO_UPDATE }}
+          REA_AUTO_UPDATE: ${{ vars.REA_AUTO_UPDATE }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_RUN_MINUTES: ${{ inputs.run_minutes }}
           INPUT_HANDOFF_LEAD: ${{ inputs.handoff_lead_minutes }}
-          INPUT_DECOMPILE_REF: ${{ inputs.decompile_ref }}
+          INPUT_REA_VERSION: ${{ inputs.rea_version }}
         run: |
           set -euo pipefail
           REPO="${GITHUB_REPOSITORY}"
           RUN_MINS="${INPUT_RUN_MINUTES:-325}"
           HANDOFF_MINS="${INPUT_HANDOFF_LEAD:-10}"
-          REQ_REF="${INPUT_DECOMPILE_REF:-main}"
-          if ! [[ "$REQ_REF" =~ ^[0-9A-Za-z._/-]{1,80}$ ]]; then
-            echo "::warning::Invalid decompile_ref '$REQ_REF', defaulting to main"
-            REQ_REF="main"
-          fi
 
           echo "run_minutes=$RUN_MINS" >> "$GITHUB_OUTPUT"
           echo "handoff_lead_minutes=$HANDOFF_MINS" >> "$GITHUB_OUTPUT"
-          echo "decompile_ref=$REQ_REF" >> "$GITHUB_OUTPUT"
 
-          FULL_SHA=$(curl -sf --max-time 15 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/1llu50ry/Decompile/commits/${REQ_REF}" \
-            | jq -r '.sha // empty' 2>/dev/null || true)
-
-          if [[ "$FULL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            DECOMPILE_SHA="${FULL_SHA:0:12}"
-            FETCH_REF="$FULL_SHA"
+          RESOLVED_REA_VER="7.1.0"
+          REQ_REA_VER="${INPUT_REA_VERSION:-latest}"
+          if [ "$REQ_REA_VER" = "latest" ] || [ -z "$REQ_REA_VER" ]; then
+            NPM_VER=$(curl -sf --max-time 15 "https://registry.npmjs.org/rea-agents/latest" | jq -r '.version // empty' 2>/dev/null || true)
+            if [[ "$NPM_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              RESOLVED_REA_VER="$NPM_VER"
+            fi
+          elif [[ "$REQ_REA_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            RESOLVED_REA_VER="$REQ_REA_VER"
           else
-            DECOMPILE_SHA="ghcr-latest"
-            FETCH_REF="$REQ_REF"
+            echo "::warning::Invalid rea_version '$REQ_REA_VER', defaulting to $RESOLVED_REA_VER"
           fi
-          echo "Resolved 1llu50ry/Decompile ref=$REQ_REF -> sha=$DECOMPILE_SHA (fetch=$FETCH_REF)"
-          echo "decompile_sha=$DECOMPILE_SHA" >> "$GITHUB_OUTPUT"
-          echo "decompile_fetch_ref=$FETCH_REF" >> "$GITHUB_OUTPUT"
+          echo "Resolved target rea-agents version: $RESOLVED_REA_VER (requested=$REQ_REA_VER)"
+          echo "rea_version=$RESOLVED_REA_VER" >> "$GITHUB_OUTPUT"
 
           UPDATE_ROLLOUT="false"
           SUPERSEDE_IDS=""
@@ -120,7 +110,7 @@ jobs:
           fi
 
           ACTIVE_COUNT=$(echo "$ACTIVE_JSON" | jq 'length')
-          echo "Other active/queued runs: $ACTIVE_COUNT"
+          echo "Other active/queued rea-mcp runs: $ACTIVE_COUNT"
 
           if [ "$ACTIVE_COUNT" -ge 2 ]; then
             echo "Handoff already active (2+ runs) -> skip"
@@ -137,7 +127,7 @@ jobs:
               "https://api.github.com/repos/${REPO}/contents/mcp-live/connection.json?ref=mcp-live" || true)
 
             LIVE_SERVICE=""
-            LIVE_TARGET_SHA=""
+            LIVE_TARGET_VER=""
             NOW_EPOCH=$(date -u +%s)
             EXP_EPOCH=0
             HB_EPOCH=0
@@ -147,16 +137,15 @@ jobs:
               EXP_STR=$(echo "$CONN_RAW" | jq -r '.expires_at // empty' 2>/dev/null || true)
               HB_STR=$(echo "$CONN_RAW" | jq -r '.heartbeat_at // empty' 2>/dev/null || true)
               LIVE_SERVICE=$(echo "$CONN_RAW" | jq -r '.service // empty' 2>/dev/null || true)
-              LIVE_TARGET_SHA=$(echo "$CONN_RAW" | jq -r '.decompile_target_commit // .decompile_commit // empty' 2>/dev/null || true)
+              LIVE_TARGET_VER=$(echo "$CONN_RAW" | jq -r '.rea_target_version // .rea_agents_version // empty' 2>/dev/null || true)
               [ -n "$EXP_STR" ] && EXP_EPOCH=$(date -u -d "$EXP_STR" +%s 2>/dev/null || echo 0)
               [ -n "$HB_STR" ] && HB_EPOCH=$(date -u -d "$HB_STR" +%s 2>/dev/null || echo 0)
             fi
 
-            if [ "${DECOMPILE_AUTO_UPDATE:-true}" != "false" ] && [ "$READY" = "true" ] && [ "$LIVE_SERVICE" = "1llu50ry/Decompile" ] \
-              && [ -n "$LIVE_TARGET_SHA" ] && [ "$LIVE_TARGET_SHA" != "$DECOMPILE_SHA" ]; then
+            if [ "${REA_AUTO_UPDATE:-true}" != "false" ] && [ "$READY" = "true" ] && ( [ "$LIVE_SERVICE" != "morluto/rea" ] || ( [ -n "$LIVE_TARGET_VER" ] && [ "$LIVE_TARGET_VER" != "$RESOLVED_REA_VER" ] ) ); then
               UPDATE_ROLLOUT="true"
               SUPERSEDE_IDS=$(printf '%s\n' "$ACTIVE_IDS" | sed '/^$/d' | paste -sd, -)
-              echo "New 1llu50ry/Decompile commit detected ($LIVE_TARGET_SHA -> $DECOMPILE_SHA) -> starting rollout (supersede: $SUPERSEDE_IDS)"
+              echo "Rollout needed (service=$LIVE_SERVICE ver=${LIVE_TARGET_VER:-none} -> morluto/rea@$RESOLVED_REA_VER) -> supersede: $SUPERSEDE_IDS"
               echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
               echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
               echo "should_start=true" >> "$GITHUB_OUTPUT"
@@ -171,7 +160,7 @@ jobs:
               OTHER_AGE=$(( NOW_EPOCH - OTHER_CREATED_EPOCH ))
 
               if [ "$OTHER_STATUS" = "queued" ] || [ "$OTHER_AGE" -lt 360 ]; then
-                echo "Current shift still starting/queued (status=$OTHER_STATUS age=${OTHER_AGE}s) -> skip"
+                echo "Current shift is still starting/queued (status=$OTHER_STATUS age=${OTHER_AGE}s) -> skip"
                 echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
                 echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
                 echo "should_start=false" >> "$GITHUB_OUTPUT"
@@ -180,9 +169,9 @@ jobs:
 
               REM_SEC=$(( EXP_EPOCH - NOW_EPOCH ))
               HB_AGE=$(( NOW_EPOCH - HB_EPOCH ))
-              echo "Active shift healthy? service=$LIVE_SERVICE ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE sha=$LIVE_TARGET_SHA"
+              echo "Active shift healthy? service=${LIVE_SERVICE:-none} ready=$READY rem_sec=$REM_SEC hb_age=$HB_AGE ver=$LIVE_TARGET_VER"
 
-              if [ "$READY" = "true" ] && [ "$REM_SEC" -gt 2400 ] && [ "$HB_AGE" -lt 720 ]; then
+              if [ "$READY" = "true" ] && [ "$LIVE_SERVICE" = "morluto/rea" ] && [ "$REM_SEC" -gt 2400 ] && [ "$HB_AGE" -lt 720 ]; then
                 echo "Current shift is healthy with >40m remaining -> skip"
                 echo "update_rollout=$UPDATE_ROLLOUT" >> "$GITHUB_OUTPUT"
                 echo "supersede_run_ids=$SUPERSEDE_IDS" >> "$GITHUB_OUTPUT"
@@ -202,9 +191,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      MCP_PORT: "7777"
+      MCP_PORT: "8787"
+      UPSTREAM_PORT: "8766"
+      GHIDRA_VERSION: "12.2"
+      GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+      JDK_URL: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
+      JADX_MCP_URL: https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar
+      JADX_MCP_SHA256: 4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372
+      RIZIN_URL: https://github.com/rizinorg/rizin/releases/download/v0.9.1/rizin-v0.9.1-static-x86_64.tar.xz
+      RIZIN_SHA256: 9102249a9f0b6319c5334a2e5cf8d9cc3f2035e1d3def027c41f6a90f647e8cf
+      WABT_URL: https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz
+      WAKARU_URL: https://github.com/pionxzh/wakaru/releases/download/v1.14.0/wakaru-linux-x64.tar.gz
+      MITMPROXY_URL: https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz
       CLOUDFLARED_URL: https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
       NGROK_URL: https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+      GHIDRA_HEADLESS_MAXMEM: "6G"
+      REA_GHIDRA_STARTUP_TIMEOUT_MS: "3600000"
       LIVE_BRANCH: mcp-live
     steps:
       - name: Reclaim runner disk space
@@ -218,352 +220,307 @@ jobs:
           persist-credentials: true
           fetch-depth: 1
 
-      - name: Restore cached 1llu50ry/Decompile Docker image
-        id: img_cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ needs.watchdog.outputs.decompile_sha }}
-          restore-keys: |
-            v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-
-
-      - name: Build or load 1llu50ry/Decompile Docker image
-        id: build_img
+      - name: Install official Linux RE providers & system utilities
         shell: bash
-        env:
-          TARGET_REF: ${{ needs.watchdog.outputs.decompile_fetch_ref }}
-          TARGET_SHA: ${{ needs.watchdog.outputs.decompile_sha }}
-          CACHE_HIT: ${{ steps.img_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          IMG_TAR="$RUNNER_TEMP/decompile-image.tar.zst"
-          SRC_DIR="$RUNNER_TEMP/decompile-src"
-          OVERLAY_DIR="$RUNNER_TEMP/decompile-overlay"
-          FALLBACK="false"
-          ACTUAL_SHA="$TARGET_SHA"
-          LOADED=0
-
-          wrap_image() {
-            local src_img="$1"
-            rm -rf "$OVERLAY_DIR"
-            mkdir -p "$OVERLAY_DIR"
-            cp "$GITHUB_WORKSPACE/scripts/patch-decompile-http.mjs" "$OVERLAY_DIR/patch-decompile-http.mjs"
-            cat << 'EOF' > "$OVERLAY_DIR/Dockerfile"
-          ARG BASE_IMAGE=decompile-mcp:raw
-          FROM ${BASE_IMAGE} AS upstream
-
-          FROM node:26-trixie-slim
-          ENV DEBIAN_FRONTEND=noninteractive
-          RUN apt-get update \
-              && apt-get install -y --no-install-recommends dumb-init curl ca-certificates gdb lldb \
-              && curl -fsSL -o /tmp/r2.deb https://github.com/radareorg/radare2/releases/download/6.2.6/radare2_6.2.6_amd64.deb \
-              && curl -fsSL -o /tmp/r2g.deb https://github.com/radareorg/r2ghidra/releases/download/6.2.6/r2ghidra_6.2.6_amd64.deb \
-              && apt-get install -y --no-install-recommends /tmp/r2.deb /tmp/r2g.deb \
-              && rm -f /tmp/r2.deb /tmp/r2g.deb \
-              && rm -rf /var/lib/apt/lists/*
-
-          WORKDIR /app
-          COPY --from=upstream /app /app
-          COPY patch-decompile-http.mjs /tmp/patch-decompile-http.mjs
-          RUN node /tmp/patch-decompile-http.mjs /app/dist/index.js /app/dist/native-r2.js \
-              && node --check /app/dist/index.js \
-              && node --check /app/dist/native-r2.js \
-              && rm -f /tmp/patch-decompile-http.mjs \
-              && node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db"); db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;"); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("Unexpected skills count: " + n); console.log("Converted skills.db to DELETE mode; skills=" + n);' \
-              && rm -f /app/db/skills.db-wal /app/db/skills.db-shm \
-              && chmod 0444 /app/db/skills.db \
-              && mkdir -p /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory \
-              && chown node:node /app /app/db /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory
-
-          USER node
-          RUN node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db", { readOnly: true }); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("RO skills check failed: " + n); console.log("RO verify skills.db as node OK; skills=" + n);' \
-              && r2 -q -c "Lc" - | grep -qi ghidra \
-              && gdb --version | head -1 \
-              && lldb --version
-
-          ENV MCP_TRANSPORT=http \
-              MCP_HTTP_HOST=0.0.0.0 \
-              MCP_HTTP_PORT=7777 \
-              NODE_ENV=production
-          EXPOSE 7777
-          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-            CMD node -e "require('node:http').get('http://127.0.0.1:7777/healthz', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
-          ENTRYPOINT ["/usr/bin/dumb-init", "--"]
-          CMD ["node", "dist/index.js"]
-          EOF
-            DOCKER_BUILDKIT=1 docker build --build-arg BASE_IMAGE="$src_img" -t decompile-mcp:live "$OVERLAY_DIR"
-            rm -rf "$OVERLAY_DIR"
-          }
-
-          mcp_post() {
-            local sid="$1"
-            local payload="$2"
-            local hdr_file="$3"
-            local body_file="$4"
-            local -a args=(
-              -sS --max-time 45
-              -D "$hdr_file" -o "$body_file" -w '%{http_code}'
-              -H "Content-Type: application/json"
-              -H "Accept: application/json, text/event-stream"
-            )
-            if [ -n "$sid" ]; then
-              args+=(-H "Mcp-Session-Id: $sid")
-            fi
-            curl "${args[@]}" -d "$payload" "http://127.0.0.1:17777/mcp" || echo "000"
-          }
-
-          smoke_test_image() {
-            local tmp_dir="$RUNNER_TEMP/smoke-http"
-            rm -rf "$tmp_dir"
-            mkdir -p "$tmp_dir"
-            docker rm -f decompile-smoke >/dev/null 2>&1 || true
-            docker run -d --name decompile-smoke --init \
-              --cap-drop=ALL \
-              --security-opt=no-new-privileges \
-              -p 127.0.0.1:17777:7777 \
-              -e MCP_TRANSPORT=http \
-              -e MCP_HTTP_HOST=0.0.0.0 \
-              -e MCP_HTTP_PORT=7777 \
-              -e MCP_CODE_HARNESS=0 \
-              -e MCP_FS_ALLOW=/samples \
-              -v "${GITHUB_WORKSPACE}/bin:/samples:ro" \
-              decompile-mcp:live >/dev/null
-
-            local ok=0
-            for i in $(seq 1 30); do
-              if curl -sf --max-time 3 "http://127.0.0.1:17777/healthz" | jq -e '.status == "ok"' >/dev/null 2>&1; then
-                ok=1
-                break
-              fi
-              sleep 1
-            done
-            if [ "$ok" -ne 1 ]; then
-              echo "::warning::Smoke /healthz failed"
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            local init_payload='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}'
-            local notif_payload='{"jsonrpc":"2.0","method":"notifications/initialized"}'
-            local list_payload='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-            local stats_payload='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_stats","arguments":{}}}'
-            local sandbox_payload='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"file_summary","arguments":{"path":"/etc/passwd"}}}'
-            local hub_payload='{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hub_connect","arguments":{"id":"smoke","transport":"stdio","cmd":"/bin/true"}}}'
-            local r2_ver_payload='{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"r2_version","arguments":{}}}'
-            local gdb_ver_payload='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gdb_version","arguments":{}}}'
-            local lldb_ver_payload='{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lldb_version","arguments":{}}}'
-            local r2_dec_payload='{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"r2_decompile","arguments":{"path":"/samples/AWSS3","addr":"0xc304"}}}'
-            local r2_esc_payload='{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"r2_cmd","arguments":{"path":"/samples/AWSS3","cmd":"s 0; !id"}}}'
-
-            # Session 1: initialize + notifications/initialized + tools/list
-            local code sid1 sid2
-            code=$(mcp_post "" "$init_payload" "$tmp_dir/s1_init.hdr" "$tmp_dir/s1_init.body")
-            sid1=$(grep -i '^mcp-session-id:' "$tmp_dir/s1_init.hdr" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r' || true)
-            if [ "$code" != "200" ] || [ -z "$sid1" ] || ! grep -qE '"protocolVersion"|"serverInfo"' "$tmp_dir/s1_init.body"; then
-              echo "::warning::Smoke Session 1 initialize failed (HTTP $code, sid=$sid1)"
-              cat "$tmp_dir/s1_init.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            mcp_post "$sid1" "$notif_payload" "$tmp_dir/s1_notif.hdr" "$tmp_dir/s1_notif.body" >/dev/null
-            code=$(mcp_post "$sid1" "$list_payload" "$tmp_dir/s1_list.hdr" "$tmp_dir/s1_list.body")
-            if [ "$code" != "200" ] || ! grep -q '"tools"' "$tmp_dir/s1_list.body"; then
-              echo "::warning::Smoke Session 1 tools/list failed (HTTP $code)"
-              cat "$tmp_dir/s1_list.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Session 2: fresh initialize + notifications/initialized + db_stats (must load skills.db)
-            code=$(mcp_post "" "$init_payload" "$tmp_dir/s2_init.hdr" "$tmp_dir/s2_init.body")
-            sid2=$(grep -i '^mcp-session-id:' "$tmp_dir/s2_init.hdr" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r' || true)
-            if [ "$code" != "200" ] || [ -z "$sid2" ] || [ "$sid2" = "$sid1" ] || ! grep -qE '"protocolVersion"|"serverInfo"' "$tmp_dir/s2_init.body"; then
-              echo "::warning::Smoke Session 2 initialize failed (HTTP $code, sid1=$sid1, sid2=$sid2)"
-              cat "$tmp_dir/s2_init.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            mcp_post "$sid2" "$notif_payload" "$tmp_dir/s2_notif.hdr" "$tmp_dir/s2_notif.body" >/dev/null
-            code=$(mcp_post "$sid2" "$stats_payload" "$tmp_dir/s2_call.hdr" "$tmp_dir/s2_call.body")
-            if [ "$code" != "200" ] || ! grep -q 'skills:' "$tmp_dir/s2_call.body" || grep -q 'No DB at' "$tmp_dir/s2_call.body"; then
-              echo "::warning::Smoke Session 2 db_stats failed (HTTP $code)"
-              cat "$tmp_dir/s2_call.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Session 1 still alive after Session 2 + skills.db loaded
-            code=$(mcp_post "$sid1" "$stats_payload" "$tmp_dir/s1_call.hdr" "$tmp_dir/s1_call.body")
-            if [ "$code" != "200" ] || ! grep -q 'skills:' "$tmp_dir/s1_call.body" || grep -q 'No DB at' "$tmp_dir/s1_call.body"; then
-              echo "::warning::Smoke Session 1 reuse after Session 2 failed (HTTP $code)"
-              cat "$tmp_dir/s1_call.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # CLI RE binaries: r2_version, gdb_version, lldb_version
-            code=$(mcp_post "$sid1" "$r2_ver_payload" "$tmp_dir/s1_r2v.hdr" "$tmp_dir/s1_r2v.body")
-            if [ "$code" != "200" ] || ! grep -q '6\.2\.6' "$tmp_dir/s1_r2v.body"; then
-              echo "::warning::Smoke r2_version failed (HTTP $code)"
-              cat "$tmp_dir/s1_r2v.body" || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-            code=$(mcp_post "$sid1" "$gdb_ver_payload" "$tmp_dir/s1_gdbv.hdr" "$tmp_dir/s1_gdbv.body")
-            if [ "$code" != "200" ] || ! grep -q 'GNU gdb' "$tmp_dir/s1_gdbv.body"; then
-              echo "::warning::Smoke gdb_version failed (HTTP $code)"
-              cat "$tmp_dir/s1_gdbv.body" || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-            code=$(mcp_post "$sid1" "$lldb_ver_payload" "$tmp_dir/s1_lldbv.hdr" "$tmp_dir/s1_lldbv.body")
-            if [ "$code" != "200" ] || ! grep -q 'lldb version' "$tmp_dir/s1_lldbv.body"; then
-              echo "::warning::Smoke lldb_version failed (HTTP $code)"
-              cat "$tmp_dir/s1_lldbv.body" || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Live r2ghidra decompile on /samples/AWSS3 @ 0xc304
-            code=$(mcp_post "$sid1" "$r2_dec_payload" "$tmp_dir/s1_r2d.hdr" "$tmp_dir/s1_r2d.body")
-            if [ "$code" != "200" ] || grep -q '"isError":true' "$tmp_dir/s1_r2d.body" || ! grep -qE '_serverUdidStatus|objc_' "$tmp_dir/s1_r2d.body"; then
-              echo "::warning::Smoke r2_decompile on AWSS3 failed (HTTP $code)"
-              cat "$tmp_dir/s1_r2d.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Shell escape check on r2_cmd
-            code=$(mcp_post "$sid1" "$r2_esc_payload" "$tmp_dir/s1_r2esc.hdr" "$tmp_dir/s1_r2esc.body")
-            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_r2esc.body"; then
-              echo "::warning::Smoke r2_cmd shell escape check failed (HTTP $code)"
-              cat "$tmp_dir/s1_r2esc.body" || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Sandbox check: file_summary(/etc/passwd) must be denied
-            code=$(mcp_post "$sid1" "$sandbox_payload" "$tmp_dir/s1_sb.hdr" "$tmp_dir/s1_sb.body")
-            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_sb.body" || ! grep -qi 'sandbox denied' "$tmp_dir/s1_sb.body"; then
-              echo "::warning::Smoke sandbox check failed (HTTP $code)"
-              cat "$tmp_dir/s1_sb.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Hardened RCE block check: hub_connect stdio must be disabled
-            code=$(mcp_post "$sid1" "$hub_payload" "$tmp_dir/s1_hub.hdr" "$tmp_dir/s1_hub.body")
-            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_hub.body" || ! grep -qi 'disabled in hardened public mode' "$tmp_dir/s1_hub.body"; then
-              echo "::warning::Smoke hardened RCE check failed (HTTP $code)"
-              cat "$tmp_dir/s1_hub.body" || true
-              docker logs --tail 50 decompile-smoke || true
-              docker rm -f decompile-smoke >/dev/null 2>&1 || true
-              rm -rf "$tmp_dir"
-              return 1
-            fi
-
-            # Unknown session returns HTTP 404
-            code=$(mcp_post "nonexistent-smoke-id" "$list_payload" "$tmp_dir/s404.hdr" "$tmp_dir/s404.body")
-            docker rm -f decompile-smoke >/dev/null 2>&1 || true
-            rm -rf "$tmp_dir"
-            if [ "$code" != "404" ]; then
-              echo "::warning::Smoke unknown session expected HTTP 404, got HTTP $code"
-              return 1
-            fi
-
-            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, skills.db, r2ghidra/gdb/lldb, sandbox, hardened block, 404 verified)"
-            return 0
-          }
-
-          if [ "$CACHE_HIT" = "true" ] && [ -s "$IMG_TAR" ]; then
-            echo "Loading cached 1llu50ry/Decompile image (${TARGET_SHA})..."
-            if zstd -dc "$IMG_TAR" | docker load && docker image inspect decompile-mcp:live >/dev/null 2>&1; then
-              if smoke_test_image; then
-                LOADED=1
-              else
-                echo "::warning::Cached image failed smoke test; rebuilding from source..."
-                rm -f "$IMG_TAR"
-              fi
-            fi
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends \
+            procps util-linux binutils binutils-multiarch gdb yara apktool \
+            tshark sigrok-cli adb python3-venv unzip xz-utils zstd
+          echo "REA_APKTOOL_COMMAND=$(command -v apktool)" >> "$GITHUB_ENV"
+          echo "REA_YARA_COMMAND=$(command -v yara)" >> "$GITHUB_ENV"
+          echo "REA_TSHARK_COMMAND=$(command -v tshark)" >> "$GITHUB_ENV"
+          echo "REA_CAPINFOS_COMMAND=$(command -v capinfos)" >> "$GITHUB_ENV"
+          echo "REA_SIGROK_COMMAND=$(command -v sigrok-cli)" >> "$GITHUB_ENV"
+          CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -n "$CHROME_BIN" ]; then
+            echo "REA_BROWSER_EXECUTABLE=$CHROME_BIN" >> "$GITHUB_ENV"
+            echo "REA_BROWSER_NO_SANDBOX=true" >> "$GITHUB_ENV"
           fi
 
-          if [ "$LOADED" -eq 0 ]; then
-            rm -rf "$SRC_DIR"
-            echo "Sparse-cloning 1llu50ry/Decompile (${TARGET_REF})..."
-            build_ok=0
-            if git init "$SRC_DIR" \
-              && git -C "$SRC_DIR" remote add origin https://github.com/1llu50ry/Decompile.git \
-              && git -C "$SRC_DIR" sparse-checkout set --no-cone \
-                /Dockerfile /.dockerignore /package.json /package-lock.json /tsconfig.json \
-                /src/ /bin/ /db/ /signatures/ /scripts/ \
-              && git -C "$SRC_DIR" fetch --depth=1 --filter=blob:none origin "$TARGET_REF" \
-              && git -C "$SRC_DIR" checkout FETCH_HEAD; then
-              ACTUAL_SHA=$(git -C "$SRC_DIR" rev-parse --short=12 HEAD)
-              echo "Checked out commit $ACTUAL_SHA; building base + overlay Docker image..."
-              if DOCKER_BUILDKIT=1 docker build -t decompile-mcp:raw "$SRC_DIR" \
-                && wrap_image decompile-mcp:raw \
-                && smoke_test_image; then
-                build_ok=1
-                rm -f "$IMG_TAR"
-                docker save decompile-mcp:live | zstd -T0 -1 -o "$IMG_TAR"
-                ls -lh "$IMG_TAR"
-              fi
-            fi
-            rm -rf "$SRC_DIR"
-            docker rmi -f decompile-mcp:raw >/dev/null 2>&1 || true
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache/
+            ~/.cargo/registry/index/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
 
-            if [ "$build_ok" -ne 1 ]; then
-              echo "::warning::Source build or smoke test failed; checking fallback..."
-              FALLBACK="true"
-              if [ -s "$IMG_TAR" ] && zstd -dc "$IMG_TAR" | docker load && smoke_test_image; then
-                ACTUAL_SHA="cached-fallback"
-                rm -f "$IMG_TAR"
-              else
-                rm -f "$IMG_TAR"
-                docker pull ghcr.io/1llu50ry/decompile:latest
-                docker tag ghcr.io/1llu50ry/decompile:latest decompile-mcp:raw
-                wrap_image decompile-mcp:raw
-                docker rmi -f decompile-mcp:raw >/dev/null 2>&1 || true
-                ACTUAL_SHA="ghcr-latest"
-                smoke_test_image
-              fi
-            fi
-          fi
+      - name: Restore compiled rea-mcp gateway binary cache
+        id: bin_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/release/rea-mcp
+          key: ${{ runner.os }}-rea-mcp-gw-bin-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/*.rs') }}
 
-          echo "commit=$ACTUAL_SHA" >> "$GITHUB_OUTPUT"
-          echo "target_commit=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-          echo "fallback=$FALLBACK" >> "$GITHUB_OUTPUT"
-          df -h /
+      - name: Setup Rust toolchain (only on binary cache miss)
+        if: steps.bin_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Save Decompile Docker image cache
-        if: steps.img_cache.outputs.cache-hit != 'true' && steps.build_img.outputs.fallback != 'true'
+      - name: Build rea-mcp gateway release binary
+        if: steps.bin_cache.outputs.cache-hit != 'true'
+        run: cargo build --release
+
+      - name: Verify rea-mcp gateway binary
+        run: chmod +x ./target/release/rea-mcp && ./target/release/rea-mcp --help >/dev/null
+
+      - name: Save compiled rea-mcp gateway binary cache
+        if: steps.bin_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ steps.build_img.outputs.commit }}
+          path: target/release/rea-mcp
+          key: ${{ runner.os }}-rea-mcp-gw-bin-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/*.rs') }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.x"
+
+      - name: Restore genuine morluto/rea (rea-agents) cache
+        id: rea_npm_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v2-rea-agents-${{ needs.watchdog.outputs.rea_version }}-linux-x64
+          restore-keys: |
+            v2-rea-agents-
+
+      - name: Install & verify genuine morluto/rea (rea-agents)
+        id: rea_install
+        shell: bash
+        env:
+          TARGET_VER: ${{ needs.watchdog.outputs.rea_version }}
+        run: |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/rea-tool"
+          PKG_JSON="$PREFIX/node_modules/rea-agents/package.json"
+          FALLBACK="false"
+
+          cached_ok() {
+            local dir="$1"
+            local bin="$dir/node_modules/.bin/rea"
+            [ -x "$bin" ] || return 1
+            "$bin" mcp doctor --json | jq -e '.healthy == true' >/dev/null 2>&1
+          }
+
+          CACHED_VER=""
+          [ -f "$PKG_JSON" ] && CACHED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || true)
+
+          if [ "$CACHED_VER" = "$TARGET_VER" ] && cached_ok "$PREFIX"; then
+            echo "Using verified cached rea-agents@$CACHED_VER"
+            INSTALLED_VER="$CACHED_VER"
+          else
+            STAGING="$RUNNER_TEMP/rea-tool-staging"
+            rm -rf "$STAGING"
+            mkdir -p "$STAGING"
+            echo "Installing rea-agents@${TARGET_VER}..."
+            if npm install --prefix "$STAGING" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@${TARGET_VER}" \
+              && cached_ok "$STAGING"; then
+              rm -rf "$PREFIX"
+              mv "$STAGING" "$PREFIX"
+              INSTALLED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || echo "$TARGET_VER")
+              echo "Verified rea-agents@$INSTALLED_VER"
+            else
+              echo "::warning::rea-agents@${TARGET_VER} failed install or doctor check; checking rollback..."
+              rm -rf "$STAGING"
+              FALLBACK="true"
+              if [ -n "$CACHED_VER" ] && cached_ok "$PREFIX"; then
+                INSTALLED_VER="$CACHED_VER"
+                echo "Kept restored fallback rea-agents@$INSTALLED_VER"
+              else
+                mkdir -p "$STAGING"
+                npm install --prefix "$STAGING" --no-audit --no-fund --ignore-scripts --save-exact "rea-agents@7.1.0"
+                cached_ok "$STAGING"
+                rm -rf "$PREFIX"
+                mv "$STAGING" "$PREFIX"
+                INSTALLED_VER=$(jq -r '.version // empty' "$PKG_JSON" 2>/dev/null || echo "7.1.0")
+                echo "Rolled back to baseline rea-agents@7.1.0"
+              fi
+            fi
+          fi
+
+          # Install bundled morluto/rea skill cleanly on headless runner
+          "$PREFIX/node_modules/.bin/rea" setup --yes --skill --json || true
+          if [ ! -f "$HOME/.agents/skills/reverse-engineer-anything/SKILL.md" ] && [ -d "$PREFIX/node_modules/rea-agents/skills/reverse-engineer-anything" ]; then
+            mkdir -p "$HOME/.agents/skills"
+            rm -rf "$HOME/.agents/skills/reverse-engineer-anything"
+            cp -a "$PREFIX/node_modules/rea-agents/skills/reverse-engineer-anything" "$HOME/.agents/skills/reverse-engineer-anything"
+          fi
+          "$PREFIX/node_modules/.bin/rea" doctor --skill --json || true
+
+          echo "$PREFIX/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "version=$INSTALLED_VER" >> "$GITHUB_OUTPUT"
+          echo "target_version=$TARGET_VER" >> "$GITHUB_OUTPUT"
+          echo "fallback=$FALLBACK" >> "$GITHUB_OUTPUT"
+
+      - name: Save verified morluto/rea cache
+        if: steps.rea_npm_cache.outputs.cache-hit != 'true' && steps.rea_install.outputs.fallback != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rea-tool
+          key: v2-rea-agents-${{ steps.rea_install.outputs.version }}-linux-x64
+
+      - name: Restore official RE toolchains cache (JDK 25, Ghidra 12.2, JADX, Rizin, WABT, Wakaru, Mitmproxy, pwntools)
+        id: tools_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: v2-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1
+
+      - name: Install & verify official RE providers (on cache miss or incomplete)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="${{ runner.temp }}/tools"
+          mkdir -p "$TOOLS"
+
+          # 1. JDK 25 (required by Ghidra 12.2 + JADX 0.8.0)
+          if [ ! -x "$TOOLS/jdk/bin/java" ]; then
+            rm -rf "$TOOLS/jdk"
+            mkdir -p "$TOOLS/jdk"
+            curl -fsSL "$JDK_URL" -o "$RUNNER_TEMP/jdk.tar.gz"
+            tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$TOOLS/jdk" --strip-components=1
+            rm -f "$RUNNER_TEMP/jdk.tar.gz"
+          fi
+
+          # 2. Ghidra 12.2
+          if [ ! -d "$TOOLS/ghidra" ] || [ -z "$(find "$TOOLS/ghidra" -maxdepth 3 -path '*/support/analyzeHeadless' -type f | head -1)" ]; then
+            rm -rf "$TOOLS/ghidra"
+            mkdir -p "$TOOLS/ghidra"
+            curl -fsSL "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+            unzip -oq "$RUNNER_TEMP/ghidra.zip" -d "$TOOLS/ghidra"
+            rm -f "$RUNNER_TEMP/ghidra.zip"
+          fi
+          GHIDRA_DIR=$(find "$TOOLS/ghidra" -maxdepth 2 -type d -name 'ghidra_12.2_PUBLIC*' | head -1)
+          test -n "$GHIDRA_DIR" && test -x "$GHIDRA_DIR/support/analyzeHeadless"
+
+          # 3. JADX 0.8.0 headless MCP JAR (SHA-256 verified)
+          JADX_JAR="$TOOLS/jadx/jadx-headless-mcp-0.8.0-all.jar"
+          if [ ! -f "$JADX_JAR" ] || ! echo "${JADX_MCP_SHA256}  ${JADX_JAR}" | sha256sum -c - >/dev/null 2>&1; then
+            rm -rf "$TOOLS/jadx"
+            mkdir -p "$TOOLS/jadx"
+            curl -fsSL "$JADX_MCP_URL" -o "$JADX_JAR"
+            echo "${JADX_MCP_SHA256}  ${JADX_JAR}" | sha256sum -c -
+          fi
+
+          # 4. Rizin 0.9.1 static x86_64 (SHA-256 verified)
+          RIZIN_BIN=$(find "$TOOLS/rizin" -maxdepth 4 -type f -name 'rizin' 2>/dev/null | head -1 || true)
+          if [ -z "$RIZIN_BIN" ] || [ ! -x "$RIZIN_BIN" ]; then
+            rm -rf "$TOOLS/rizin"
+            mkdir -p "$TOOLS/rizin"
+            curl -fsSL "$RIZIN_URL" -o "$RUNNER_TEMP/rizin.tar.xz"
+            echo "${RIZIN_SHA256}  $RUNNER_TEMP/rizin.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/rizin.tar.xz" -C "$TOOLS/rizin"
+            rm -f "$RUNNER_TEMP/rizin.tar.xz"
+            RIZIN_BIN=$(find "$TOOLS/rizin" -maxdepth 4 -type f -name 'rizin' | head -1)
+            chmod +x "$RIZIN_BIN"
+          fi
+          test -x "$RIZIN_BIN" && "$RIZIN_BIN" -v
+
+          # 5. WABT 1.0.42 (wasm-validate, wasm-objdump, wasm2wat)
+          WASM_OBJDUMP=$(find "$TOOLS/wabt" -maxdepth 4 -type f -name 'wasm-objdump' 2>/dev/null | head -1 || true)
+          if [ -z "$WASM_OBJDUMP" ] || [ ! -x "$WASM_OBJDUMP" ]; then
+            rm -rf "$TOOLS/wabt"
+            mkdir -p "$TOOLS/wabt"
+            curl -fsSL "$WABT_URL" -o "$RUNNER_TEMP/wabt.tar.gz"
+            tar -xzf "$RUNNER_TEMP/wabt.tar.gz" -C "$TOOLS/wabt"
+            rm -f "$RUNNER_TEMP/wabt.tar.gz"
+            WASM_OBJDUMP=$(find "$TOOLS/wabt" -maxdepth 4 -type f -name 'wasm-objdump' | head -1)
+          fi
+          WABT_BIN_DIR=$(dirname "$WASM_OBJDUMP")
+          test -x "$WABT_BIN_DIR/wasm-validate" && test -x "$WABT_BIN_DIR/wasm2wat" && test -x "$WABT_BIN_DIR/wasm-objdump"
+
+          # 6. Wakaru 1.14.0 JS bundle decompiler
+          WAKARU_BIN=$(find "$TOOLS/wakaru" -maxdepth 3 -type f -name 'wakaru*' 2>/dev/null | head -1 || true)
+          if [ -z "$WAKARU_BIN" ] || [ ! -x "$WAKARU_BIN" ]; then
+            rm -rf "$TOOLS/wakaru"
+            mkdir -p "$TOOLS/wakaru"
+            curl -fsSL "$WAKARU_URL" -o "$RUNNER_TEMP/wakaru.tar.gz"
+            tar -xzf "$RUNNER_TEMP/wakaru.tar.gz" -C "$TOOLS/wakaru"
+            rm -f "$RUNNER_TEMP/wakaru.tar.gz"
+            WAKARU_BIN=$(find "$TOOLS/wakaru" -maxdepth 3 -type f \( -name 'wakaru' -o -name 'wakaru-*' \) | head -1)
+            chmod +x "$WAKARU_BIN"
+          fi
+          test -x "$WAKARU_BIN"
+
+          # 7. Mitmproxy 12.3.1 (mitmdump)
+          MITMDUMP_BIN=$(find "$TOOLS/mitmproxy" -maxdepth 3 -type f -name 'mitmdump' 2>/dev/null | head -1 || true)
+          if [ -z "$MITMDUMP_BIN" ] || [ ! -x "$MITMDUMP_BIN" ]; then
+            rm -rf "$TOOLS/mitmproxy"
+            mkdir -p "$TOOLS/mitmproxy"
+            curl -fsSL "$MITMPROXY_URL" -o "$RUNNER_TEMP/mitmproxy.tar.gz"
+            tar -xzf "$RUNNER_TEMP/mitmproxy.tar.gz" -C "$TOOLS/mitmproxy"
+            rm -f "$RUNNER_TEMP/mitmproxy.tar.gz"
+            MITMDUMP_BIN=$(find "$TOOLS/mitmproxy" -maxdepth 3 -type f -name 'mitmdump' | head -1)
+            chmod +x "$MITMDUMP_BIN"
+          fi
+          test -x "$MITMDUMP_BIN"
+
+          # 8. pwntools Python venv
+          if [ ! -x "$TOOLS/pwn-venv/bin/python" ] || ! "$TOOLS/pwn-venv/bin/python" -c "import pwn" >/dev/null 2>&1; then
+            rm -rf "$TOOLS/pwn-venv"
+            python3 -m venv "$TOOLS/pwn-venv"
+            "$TOOLS/pwn-venv/bin/pip" install --quiet --no-cache-dir pwntools
+          fi
+          "$TOOLS/pwn-venv/bin/python" -c "import pwn; print('pwntools OK')"
+
+          {
+            echo "JAVA_HOME=$TOOLS/jdk"
+            echo "GHIDRA_INSTALL_DIR=$GHIDRA_DIR"
+            echo "REA_JADX_MCP_JAR=$JADX_JAR"
+            echo "REA_WABT_BIN_DIRECTORY=$WABT_BIN_DIR"
+            echo "REA_WAKARU_COMMAND=$WAKARU_BIN"
+            echo "REA_MITMDUMP_COMMAND=$MITMDUMP_BIN"
+            echo "REA_PWNTOOLS_PYTHON=$TOOLS/pwn-venv/bin/python"
+            echo "REA_GHIDRA_CHECKPOINT_DIR=${GITHUB_WORKSPACE}/rea-cache/rea-ckpt"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "$TOOLS/jdk/bin"
+            echo "$(dirname "$RIZIN_BIN")"
+            echo "$WABT_BIN_DIR"
+            echo "$(dirname "$WAKARU_BIN")"
+            echo "$(dirname "$MITMDUMP_BIN")"
+          } >> "$GITHUB_PATH"
+          df -h /
+
+      - name: Save official RE toolchains cache
+        if: steps.tools_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: v2-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1
+
+      - name: Verify morluto/rea providers & diagnostics (doctor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          REA_BIN="${RUNNER_TEMP}/rea-tool/node_modules/.bin/rea"
+          mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+          "$REA_BIN" providers --json || true
+          DOC_JSON=$("$REA_BIN" doctor --json || true)
+          echo "$DOC_JSON"
+          echo "$DOC_JSON" | jq -e '
+            ([.checks[] | select(.name == "node" and .ok == true)] | length == 1) and
+            ([.providerInspections[] | select(.id == "ghidra" and .available == true)] | length == 1) and
+            ([.providerInspections[] | select(.id == "jadx" and .available == true)] | length == 1)
+          ' >/dev/null
+
+      - name: Restore REA Ghidra checkpoint cache (.gzf)
+        id: rea_ckpt_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: rea-cache/rea-ckpt
+          key: v1-rea-ckpt-${{ github.run_id }}
+          restore-keys: |
+            v1-rea-ckpt-
 
       - name: Install tunnel binaries
         shell: bash
@@ -582,7 +539,7 @@ jobs:
           fi
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Run 24/7 Decompile MCP server, tunnel & watchdog supervisor
+      - name: Run 24/7 genuine morluto/rea MCP server, gateway & tunnel supervisor
         shell: bash
         env:
           MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
@@ -594,28 +551,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_PAT || github.token }}
           RUN_MINUTES: ${{ needs.watchdog.outputs.run_minutes }}
           HANDOFF_LEAD_MINUTES: ${{ needs.watchdog.outputs.handoff_lead_minutes }}
-          DECOMPILE_REF: ${{ needs.watchdog.outputs.decompile_ref }}
-          DECOMPILE_COMMIT: ${{ steps.build_img.outputs.commit }}
-          DECOMPILE_TARGET_COMMIT: ${{ steps.build_img.outputs.target_commit }}
-          DECOMPILE_FALLBACK: ${{ steps.build_img.outputs.fallback }}
+          INSTALLED_REA_VER: ${{ steps.rea_install.outputs.version }}
+          TARGET_REA_VER: ${{ steps.rea_install.outputs.target_version }}
+          REA_UPDATE_FALLBACK: ${{ steps.rea_install.outputs.fallback }}
           UPDATE_ROLLOUT: ${{ needs.watchdog.outputs.update_rollout }}
           SUPERSEDE_RUN_IDS: ${{ needs.watchdog.outputs.supersede_run_ids }}
         run: |
           set -uo pipefail
-          rm -f "$RUNNER_TEMP/decompile-image.tar.zst" || true
-          mkdir -p \
-            "$RUNNER_TEMP/decompile-cache" \
-            "$RUNNER_TEMP/decompile-audit" \
-            "$RUNNER_TEMP/decompile-mesh" \
-            "$RUNNER_TEMP/decompile-memory" \
-            "$RUNNER_TEMP/decompile-index-cache"
-          chmod 777 \
-            "$RUNNER_TEMP/decompile-cache" \
-            "$RUNNER_TEMP/decompile-audit" \
-            "$RUNNER_TEMP/decompile-mesh" \
-            "$RUNNER_TEMP/decompile-memory" \
-            "$RUNNER_TEMP/decompile-index-cache"
-
+          mkdir -p "$GITHUB_WORKSPACE/rea-cache/rea-ckpt" "$GITHUB_WORKSPACE/rea-cache/uploads"
           RUN_MINS="${RUN_MINUTES:-325}"
           if [ "$RUN_MINS" -gt 340 ]; then RUN_MINS=340; fi
           HANDOFF_MINS="${HANDOFF_LEAD_MINUTES:-10}"
@@ -629,48 +572,40 @@ jobs:
           TUNNEL_MODE="none"
           PUBLIC_URL=""
           HEALTH_URL=""
-          DASHBOARD_URL=""
+          MCP_PID=""
           TUNNEL_PID=""
 
           start_mcp() {
-            docker rm -f decompile-mcp >/dev/null 2>&1 || true
-            local docker_args=(
-              run -d
-              --name decompile-mcp
-              --init
-              --cap-drop=ALL
-              --security-opt=no-new-privileges
-              --pids-limit=256
-              --memory=6g
-              -p "127.0.0.1:${MCP_PORT}:7777"
-              -e MCP_TRANSPORT=http
-              -e MCP_HTTP_HOST=0.0.0.0
-              -e MCP_HTTP_PORT=7777
-              -e MCP_CODE_HARNESS=0
-              -e MCP_FS_ALLOW=/samples
-              -e MCP_RATE_LIMIT_PER_USER=1
-              -e MCP_RATE_LIMIT_PER_USER_SEC=30
-              -v "${GITHUB_WORKSPACE}/bin:/samples:ro"
-              -v "${RUNNER_TEMP}/decompile-cache:/app/.cache"
-              -v "${RUNNER_TEMP}/decompile-audit:/app/.audit"
-              -v "${RUNNER_TEMP}/decompile-mesh:/app/.agent-mesh"
-              -v "${RUNNER_TEMP}/decompile-memory:/app/.memory"
-              -v "${RUNNER_TEMP}/decompile-index-cache:/app/.index-cache"
+            local args=(
+              serve
+              --host 127.0.0.1
+              --port "${MCP_PORT}"
+              --allowed-root "${GITHUB_WORKSPACE}"
+              --cache-dir "${GITHUB_WORKSPACE}/rea-cache"
+              --upload-dir "${GITHUB_WORKSPACE}/rea-cache/uploads"
+              --upstream-primary
+              --upstream-rea-bin "${RUNNER_TEMP}/rea-tool/node_modules/.bin/rea"
+              --upstream-port "${UPSTREAM_PORT}"
             )
             if [ -n "${MCP_AUTH_TOKEN:-}" ]; then
-              docker_args+=(-e "MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN}")
+              args+=(--auth-token "${MCP_AUTH_TOKEN}")
             fi
-            docker "${docker_args[@]}" decompile-mcp:live >/dev/null
-
-            for i in $(seq 1 45); do
-              if curl -sf --max-time 5 "http://127.0.0.1:${MCP_PORT}/healthz" >/dev/null 2>&1; then
-                echo "decompile-mcp healthy (container up)"
+            "${GITHUB_WORKSPACE}/target/release/rea-mcp" "${args[@]}" > "$RUNNER_TEMP/mcp.log" 2>&1 &
+            MCP_PID=$!
+            for i in $(seq 1 90); do
+              if ! kill -0 "$MCP_PID" 2>/dev/null; then
+                break
+              fi
+              local hjson
+              hjson=$(curl -sf "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
+              if [ -n "$hjson" ] && echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true and (.upstream.cached_tools_count // 0) > 50' >/dev/null 2>&1; then
+                echo "morluto/rea + rea-mcp gateway healthy (pid=$MCP_PID, tools=$(echo "$hjson" | jq -r '.upstream.cached_tools_count'))"
                 return 0
               fi
               sleep 1
             done
-            echo "decompile-mcp failed to become healthy"
-            docker logs --tail 60 decompile-mcp || true
+            echo "rea-mcp / morluto/rea failed to become healthy"
+            tail -60 "$RUNNER_TEMP/mcp.log" || true
             return 1
           }
 
@@ -682,7 +617,6 @@ jobs:
             fi
             PUBLIC_URL=""
             HEALTH_URL=""
-            DASHBOARD_URL=""
 
             # Tier 1: Permanent Cloudflare Named Tunnel
             if [ -n "${CLOUDFLARED_TUNNEL_TOKEN:-}" ]; then
@@ -696,8 +630,7 @@ jobs:
                   base="${PUBLIC_MCP_URL%/}"
                   root="${base%/mcp}"
                   PUBLIC_URL="${root}/mcp"
-                  HEALTH_URL="${root}/healthz"
-                  DASHBOARD_URL="${root}/dashboard"
+                  HEALTH_URL="${root}/health"
                 fi
                 echo "Tier 1 cloudflare-named active: $PUBLIC_URL"
                 return 0
@@ -719,10 +652,8 @@ jobs:
                 base=$(curl -sf http://127.0.0.1:4040/api/tunnels 2>/dev/null \
                   | jq -r '.tunnels[]? | select(.public_url | startswith("https://")) | .public_url' | head -1 || true)
                 if [ -n "$base" ]; then
-                  root="${base%/}"
-                  PUBLIC_URL="${root}/mcp"
-                  HEALTH_URL="${root}/healthz"
-                  DASHBOARD_URL="${root}/dashboard"
+                  PUBLIC_URL="${base%/}/mcp"
+                  HEALTH_URL="${base%/}/health"
                   echo "Tier 2 ngrok active: $PUBLIC_URL"
                   return 0
                 fi
@@ -733,7 +664,7 @@ jobs:
               echo "Tier 2 ngrok failed, falling back to quick tunnel..."
             fi
 
-            # Tier 3: Cloudflare Quick Tunnel with retry, backoff & DNS readiness check
+            # Tier 3: Cloudflare Quick Tunnel with retry, backoff & readiness check
             TUNNEL_MODE="cloudflare-quick"
             for attempt in $(seq 1 8); do
               rm -f "$RUNNER_TEMP/tunnel.log"
@@ -747,8 +678,7 @@ jobs:
                 base=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" 2>/dev/null | head -1 || true)
                 if [ -n "$base" ]; then
                   PUBLIC_URL="${base}/mcp"
-                  HEALTH_URL="${base}/healthz"
-                  DASHBOARD_URL="${base}/dashboard"
+                  HEALTH_URL="${base}/health"
                   for j in $(seq 1 8); do
                     if curl -sf --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
                       echo "Tier 3 quick tunnel active & reachable (attempt $attempt, probe $j): $PUBLIC_URL"
@@ -778,8 +708,21 @@ jobs:
             now_ts=$(date -u +%FT%TZ)
             local auth_req="false"
             [ -n "${MCP_AUTH_TOKEN:-}" ] && auth_req="true"
-            local fb_flag="false"
-            [ "${DECOMPILE_FALLBACK:-false}" = "true" ] && fb_flag="true"
+
+            local hjson live_rea_ver tools_count
+            hjson=$(curl -sf --max-time 3 "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
+            live_rea_ver=$(echo "$hjson" | jq -r '.upstream.server_version // empty' 2>/dev/null || true)
+            tools_count=$(echo "$hjson" | jq -r '.upstream.cached_tools_count // 0' 2>/dev/null || echo 0)
+            if [ -z "$live_rea_ver" ]; then
+              live_rea_ver="${INSTALLED_REA_VER:-unknown}"
+            fi
+            local target_rea_ver="${TARGET_REA_VER:-$live_rea_ver}"
+            local fallback_flag="false"
+            [ "${REA_UPDATE_FALLBACK:-false}" = "true" ] && fallback_flag="true"
+            if [ -n "$live_rea_ver" ] && [ "$live_rea_ver" != "${INSTALLED_REA_VER:-}" ] && [ "$live_rea_ver" != "unknown" ]; then
+              target_rea_ver="$live_rea_ver"
+              fallback_flag="false"
+            fi
 
             for retry in 1 2 3; do
               rm -rf "$WT"
@@ -797,7 +740,6 @@ jobs:
               jq -n \
                 --arg url "$PUBLIC_URL" \
                 --arg health "$HEALTH_URL" \
-                --arg dash "$DASHBOARD_URL" \
                 --arg mode "$TUNNEL_MODE" \
                 --argjson ready "$ready_flag" \
                 --argjson auth "$auth_req" \
@@ -805,22 +747,23 @@ jobs:
                 --arg started "$STARTED_AT" \
                 --arg hb "$now_ts" \
                 --arg exp "$EXPIRES_AT" \
-                --arg d_commit "${DECOMPILE_COMMIT:-unknown}" \
-                --arg d_target "${DECOMPILE_TARGET_COMMIT:-unknown}" \
-                --argjson d_fb "$fb_flag" \
+                --arg rea_ver "$live_rea_ver" \
+                --arg rea_target "$target_rea_ver" \
+                --argjson rea_fb "$fallback_flag" \
+                --argjson tools_count "$tools_count" \
                 '{
-                  service: "1llu50ry/Decompile",
+                  service: "morluto/rea",
                   url: (if $url == "" then null else $url end),
                   health_url: (if $health == "" then null else $health end),
-                  dashboard_url: (if $dash == "" then null else $dash end),
                   transport: "streamable-http",
                   auth_required: $auth,
                   tunnel_mode: $mode,
                   ready: $ready,
                   run_id: $run_id,
-                  decompile_commit: $d_commit,
-                  decompile_target_commit: $d_target,
-                  decompile_update_fallback: $d_fb,
+                  rea_agents_version: (if $rea_ver == "" or $rea_ver == "unknown" then null else $rea_ver end),
+                  rea_target_version: (if $rea_target == "" or $rea_target == "unknown" then null else $rea_target end),
+                  rea_update_fallback: $rea_fb,
+                  tools_count: $tools_count,
                   started_at: $started,
                   heartbeat_at: $hb,
                   expires_at: $exp
@@ -840,10 +783,9 @@ jobs:
           }
 
           cleanup_pids() {
-            echo "Stopping decompile-mcp container and tunnel..."
+            echo "Stopping rea-mcp gateway, morluto/rea child, and tunnel..."
             [ -n "${TUNNEL_PID:-}" ] && kill -TERM "$TUNNEL_PID" 2>/dev/null || true
-            docker logs --tail 60 decompile-mcp > "$RUNNER_TEMP/mcp.log" 2>&1 || true
-            docker rm -f decompile-mcp >/dev/null 2>&1 || true
+            [ -n "${MCP_PID:-}" ] && kill -TERM "$MCP_PID" 2>/dev/null || true
             wait 2>/dev/null || true
           }
           trap cleanup_pids EXIT
@@ -873,21 +815,26 @@ jobs:
             sleep 60
             NOW=$(date +%s)
 
-            # 1. Check container & local /healthz
-            CONT_UP=$(docker inspect -f '{{.State.Running}}' decompile-mcp 2>/dev/null || echo "false")
-            if [ "$CONT_UP" != "true" ]; then
-              echo "decompile-mcp container stopped -> restarting"
-              docker logs --tail 40 decompile-mcp || true
+            # 1. Check gateway + upstream morluto/rea health (2-strike retry)
+            if ! kill -0 "$MCP_PID" 2>/dev/null; then
+              echo "rea-mcp exited -> restarting"
+              wait "$MCP_PID" 2>/dev/null || true
               start_mcp
-            elif ! curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/healthz" >/dev/null 2>&1; then
-              sleep 3
-              if ! curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/healthz" >/dev/null 2>&1; then
-                echo "decompile-mcp /healthz failed twice -> restarting container"
-                start_mcp
+            else
+              hjson=$(curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
+              if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true' >/dev/null 2>&1; then
+                sleep 5
+                hjson=$(curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
+                if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true' >/dev/null 2>&1; then
+                  echo "rea-mcp or morluto/rea unhealthy twice -> restarting"
+                  kill -TERM "$MCP_PID" 2>/dev/null || true
+                  wait "$MCP_PID" 2>/dev/null || true
+                  start_mcp
+                fi
               fi
             fi
 
-            # 2. Check tunnel process & public /healthz (2-strike tolerance)
+            # 2. Check tunnel process & public health (2-strike tolerance)
             if [ -z "${TUNNEL_PID:-}" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
               echo "Tunnel process exited"
               TUNNEL_FAILS=2
@@ -902,7 +849,7 @@ jobs:
                   TUNNEL_FAILS=0
                 else
                   TUNNEL_FAILS=$(( TUNNEL_FAILS + 1 ))
-                  echo "Public /healthz returned HTTP ${code}/${code2} (consecutive failures=$TUNNEL_FAILS)"
+                  echo "Public /health returned HTTP ${code}/${code2} (consecutive failures=$TUNNEL_FAILS)"
                 fi
               fi
             fi
@@ -952,8 +899,8 @@ jobs:
                     -d "$(jq -n \
                       --arg mins "$RUN_MINS" \
                       --arg lead "$HANDOFF_MINS" \
-                      --arg dref "${DECOMPILE_REF:-main}" \
-                      '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, decompile_ref:$dref}}')" || echo "000")
+                      --arg rver "${INSTALLED_REA_VER:-latest}" \
+                      '{ref:"main", inputs:{action:"start", run_minutes:$mins, handoff_lead_minutes:$lead, rea_version:$rver}}')" || echo "000")
                   echo "Handoff dispatch HTTP status: $DISP_CODE"
                 else
                   echo "Handoff dispatch exhausted 5 attempts (cron watchdog will cover)"
@@ -966,6 +913,14 @@ jobs:
             fi
           done
           echo "Shift deadline reached"
+
+      - name: Save warmed REA Ghidra checkpoint cache (.gzf)
+        if: always() && steps.rea_ckpt_restore.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: rea-cache/rea-ckpt
+          key: v1-rea-ckpt-${{ github.run_id }}
 
       - name: Mark mcp-live down (only if still owner)
         if: always()
@@ -994,10 +949,5 @@ jobs:
       - name: Dump tail logs
         if: always()
         run: |
-          echo "=== mcp.log ==="
-          if docker ps -a --format '{{.Names}}' | grep -qx decompile-mcp; then
-            docker logs --tail 60 decompile-mcp 2>&1 || true
-          else
-            tail -60 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
-          fi
+          echo "=== mcp.log ==="; tail -80 "$RUNNER_TEMP/mcp.log" 2>/dev/null || true
           echo "=== tunnel.log ==="; tail -40 "$RUNNER_TEMP/tunnel.log" 2>/dev/null || true

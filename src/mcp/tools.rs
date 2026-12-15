@@ -247,6 +247,47 @@ pub fn tool_catalog() -> Vec<McpToolSpec> {
     ]
 }
 
+pub fn cloud_helper_catalog() -> Vec<McpToolSpec> {
+    vec![
+        McpToolSpec {
+            name: "upload_binary",
+            description: "Upload a binary or target file (base64) directly over MCP to analyze/decompile remotely without committing to git.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Safe filename (e.g. app.dylib, libil2cpp.so, sample.apk)" },
+                    "content_base64": { "type": "string", "description": "Base64-encoded file bytes (max 200 MB)" },
+                    "open": { "type": "boolean", "default": true }
+                },
+                "required": ["filename", "content_base64"]
+            }),
+        },
+        McpToolSpec {
+            name: "open_binary_url",
+            description: "Download a binary or target file from an HTTP/HTTPS URL into the server workspace and open it for analysis.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP or HTTPS download URL" },
+                    "filename": { "type": "string", "description": "Optional filename override" }
+                },
+                "required": ["url"]
+            }),
+        },
+        McpToolSpec {
+            name: "update_rea",
+            description: "Check npm for a newer morluto/rea (rea-agents) release and optionally stage, verify via `rea mcp doctor`, activate, and hot-reload the live upstream bridge.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "version": { "type": "string", "default": "latest", "description": "Target npm dist-tag ('latest') or exact semver (e.g. '7.1.0')" },
+                    "check_only": { "type": "boolean", "default": false, "description": "When true, only compares the live upstream version against npm without installing" }
+                }
+            }),
+        },
+    ]
+}
+
 fn get_usize(args: &Value, key: &str, default: usize, min: usize, max: usize) -> usize {
     args.get(key)
         .and_then(|v| v.as_u64())
@@ -346,7 +387,12 @@ async fn store_and_open_target(
         }));
     }
 
-    open_target_path(state, session_id, &dest, "auto").await
+    let backend = if state.config.upstream_primary {
+        "upstream"
+    } else {
+        "auto"
+    };
+    open_target_path(state, session_id, &dest, backend).await
 }
 
 async fn open_target_path(
@@ -366,9 +412,10 @@ async fn open_target_path(
                     "name": "open_binary",
                     "arguments": { "path": path.to_string_lossy() }
                 })),
-                Duration::from_secs(120),
+                Duration::from_secs(600),
             )
             .await?;
+        up.set_opened_path(path).await;
         if let Some(mut sess) = state.sessions.get_mut(session_id) {
             sess.active_binary = None;
             sess.active_target_path = Some(path.to_path_buf());
@@ -452,12 +499,75 @@ async fn open_target_path(
     }
 }
 
+fn normalize_upstream_args(state: &McpServerState, tool_name: &str, mut args: Value) -> Value {
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("backend");
+        if obj.get("provider").and_then(|v| v.as_str()) == Some("upstream") {
+            obj.remove("provider");
+        }
+        if tool_name == "open_binary" {
+            if let Some(raw_path) = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+            {
+                if let Ok(resolved) = state.resolve_allowed_path(&raw_path) {
+                    obj.insert(
+                        "path".to_string(),
+                        Value::String(resolved.display().to_string()),
+                    );
+                }
+            }
+        }
+    }
+    args
+}
+
 pub async fn dispatch_tool_or_upstream(
     state: &McpServerState,
     session_id: &str,
     tool_name: &str,
     args: Value,
 ) -> Result<ToolOutcome, ReaError> {
+    if state.config.upstream_primary {
+        match tool_name {
+            "upload_binary" | "open_binary_url" | "update_rea" => {
+                return dispatch_tool_inner(state, session_id, tool_name, args).await;
+            }
+            _ => {
+                let up = state.upstream.as_ref().ok_or_else(|| {
+                    ReaError::InvalidInput("upstream morluto/rea server not configured".to_string())
+                })?;
+                if tool_name == "open_binary" {
+                    if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
+                        match state.resolve_allowed_path(raw_path) {
+                            Ok(canon) => {
+                                up.set_opened_path(&canon).await;
+                                if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                                    sess.active_binary = None;
+                                    sess.active_target_path = Some(canon);
+                                }
+                            }
+                            Err(ReaError::SecurityViolation(msg)) => {
+                                return Err(ReaError::SecurityViolation(msg));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                let forwarded = normalize_upstream_args(state, tool_name, args);
+                let res = up
+                    .forward_rpc(
+                        "tools/call",
+                        Some(json!({ "name": tool_name, "arguments": forwarded })),
+                        Duration::from_secs(600),
+                    )
+                    .await?;
+                return Ok(ToolOutcome::RawMcpEnvelope(res));
+            }
+        }
+    }
+
     let force_upstream = args
         .get("backend")
         .and_then(|v| v.as_str())
@@ -469,13 +579,7 @@ pub async fn dispatch_tool_or_upstream(
 
     if force_upstream && tool_name != "open_binary" {
         if let Some(ref up) = state.upstream {
-            let mut forwarded = args.clone();
-            if let Some(obj) = forwarded.as_object_mut() {
-                obj.remove("backend");
-                if obj.get("provider").and_then(|v| v.as_str()) == Some("upstream") {
-                    obj.remove("provider");
-                }
-            }
+            let forwarded = normalize_upstream_args(state, tool_name, args.clone());
             let res = up
                 .forward_rpc(
                     "tools/call",

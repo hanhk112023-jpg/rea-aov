@@ -104,7 +104,76 @@ async fn mcp_post(
     let prefers_sse_only =
         accept.contains("text/event-stream") && !accept.contains("application/json");
 
-    match state.handle_rpc(req_session_id, req).await {
+    let rpc_res = if req.jsonrpc == "2.0"
+        && req.method == "tools/call"
+        && req.id.is_some()
+        && accept.contains("text/event-stream")
+    {
+        let pre_sid = match state.get_or_ensure_session(req_session_id) {
+            Ok(s) => s,
+            Err(ReaError::SessionNotFound(msg)) => {
+                return (StatusCode::NOT_FOUND, Json(json!({"error": msg}))).into_response();
+            }
+            Err(err) => {
+                let rpc_err = JsonRpcResponse::err(
+                    req.id,
+                    -32603,
+                    err.to_string(),
+                    Some(err.to_mcp_error_value()),
+                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(rpc_err)).into_response();
+            }
+        };
+        let req_id_for_err = req.id.clone();
+        let state_bg = Arc::clone(&state);
+        let sid_bg = pre_sid.clone();
+        let mut rpc_fut = Box::pin(async move { state_bg.handle_rpc(Some(&sid_bg), req).await });
+        tokio::select! {
+            res = &mut rpc_fut => res,
+            _ = tokio::time::sleep(Duration::from_secs(20)) => {
+                let s = stream! {
+                    yield Ok::<Event, Infallible>(Event::default().comment("keepalive"));
+                    let mut interval = tokio::time::interval(Duration::from_secs(15));
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            res = &mut rpc_fut => {
+                                let payload = match res {
+                                    Ok((_, Some(rpc_resp))) => serde_json::to_string(&rpc_resp).unwrap_or_default(),
+                                    Ok((_, None)) => String::new(),
+                                    Err(err) => {
+                                        let rpc_err = JsonRpcResponse::err(
+                                            req_id_for_err.clone(),
+                                            -32603,
+                                            err.to_string(),
+                                            Some(err.to_mcp_error_value()),
+                                        );
+                                        serde_json::to_string(&rpc_err).unwrap_or_default()
+                                    }
+                                };
+                                if !payload.is_empty() {
+                                    yield Ok::<Event, Infallible>(Event::default().event("message").data(payload));
+                                }
+                                break;
+                            }
+                            _ = interval.tick() => {
+                                yield Ok::<Event, Infallible>(Event::default().comment("keepalive"));
+                            }
+                        }
+                    }
+                };
+                let mut resp = Sse::new(s).into_response();
+                if let Ok(hv) = HeaderValue::from_str(&pre_sid) {
+                    resp.headers_mut().insert("mcp-session-id", hv);
+                }
+                return resp;
+            }
+        }
+    } else {
+        state.handle_rpc(req_session_id, req).await
+    };
+
+    match rpc_res {
         Ok((sid, None)) => {
             let mut resp = StatusCode::ACCEPTED.into_response();
             if let Ok(hv) = HeaderValue::from_str(&sid) {

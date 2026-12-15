@@ -1,42 +1,51 @@
-# `rea-aov` — 24/7 `1llu50ry/Decompile` MCP Server on GitHub Actions
+# `rea-mcp` — Genuine `morluto/rea` (`rea-agents`) 24/7 Cloud Gateway
 
-Server MCP công khai 24/7 trên GitHub Actions hiện chạy **duy nhất [`1llu50ry/Decompile`](https://github.com/1llu50ry/Decompile)** bên trong Docker container được cô lập bảo mật, tự động cập nhật theo commit `main` mới nhất của `1llu50ry/Decompile` và nối ca liên tục 0 giây gián đoạn.
+Dự án chạy **bản gốc [`morluto/rea`](https://github.com/morluto/rea) (`rea-agents`)** 24/7 trên GitHub Actions với đầy đủ hệ sinh thái Reverse Engineering trên Linux (Ubuntu 24.04 + Node 24.x), đứng sau cổng chuyển tiếp mỏng bằng Rust (`rea-mcp serve --upstream-primary`).
 
-> **Hướng dẫn sử dụng & tra cứu endpoints / tools / prompts:** xem [`MCP_GUIDE.md`](MCP_GUIDE.md).
-
----
-
-## Kiến trúc 24/7 trên GitHub Actions
-
-1. **Docker image build trực tiếp từ `1llu50ry/Decompile` (`.github/workflows/rea-mcp.yml`)**:
-   - Sparse-checkout đúng mã nguồn + `db/skills.db` (~88 MB SQLite FTS5) + `signatures/`, build image + smoke-test `/healthz` & `POST /mcp` (`initialize`), cache thành `.tar.zst`, tự fallback sang `ghcr.io/1llu50ry/decompile:latest` nếu build upstream gặp sự cố.
-   - Chạy container đã siết bảo mật: `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=256`, `--memory=6g`, `MCP_CODE_HARNESS=0`, `MCP_FS_ALLOW=/samples` (gắn `bin/` read-only ở `/samples`), rate-limit `30` req/s.
-2. **Nối ca 24/7 không gián đoạn & Tunnel**:
-   - Ca dài tối đa ~5h25m (`run_minutes: 325`), tự động dispatch ca gối đầu trước 10 phút qua `secrets.GH_PAT` (retry xác nhận tối đa 5 lần) + cron `watchdog` lệch giờ cao điểm (`7,22,37,52 * * * *`) làm dự phòng.
-   - Hỗ trợ 3 tầng tunnel (`CLOUDFLARED_TUNNEL_TOKEN`, `NGROK_AUTHTOKEN`/`NGROK_DOMAIN`, fallback `trycloudflare.com` với probe DNS sẵn sàng và cơ chế chịu lỗi 2 vòng trước khi đổi URL), cập nhật liên tục lên nhánh `mcp-live` → `mcp-live/connection.json`.
-3. **Tự động cập nhật (`1llu50ry/Decompile` → roll out zero-downtime)**:
-   - Workflow `.github/workflows/rea-update.yml` chạy mỗi 6 giờ (hoặc `workflow_dispatch`) kiểm tra commit mới trên `1llu50ry/Decompile@main`; khi có commit mới, ca mới được build + smoke-test + mở tunnel xong rồi mới huỷ ca cũ (**0 giây downtime**).
-   - Đặt Variable `MCP_247_ENABLED=false` để tạm dừng cron, hoặc `DECOMPILE_AUTO_UPDATE=false` để khóa ở commit hiện tại.
+> **Tài liệu sử dụng (Endpoints, Providers, Prompts, Tool JSON):** xem [`MCP_GUIDE.md`](MCP_GUIDE.md).
 
 ---
 
-## Thành phần Rust cục bộ (`src/`)
+## Kiến trúc & Điểm nổi bật
 
-Mã nguồn Rust `rea-mcp` trong repo vẫn được giữ lại làm công cụ CLI/phân tích cục bộ (kiểm tra tự động qua `.github/workflows/rea-ci.yml`):
+1. **Upstream-Primary (`morluto/rea` chuẩn, không che tool lõi)**:
+   - Chạy `rea mcp --http` (một phiên duy nhất từ `morluto/rea`) đằng sau gateway Rust `rea-mcp serve --upstream-primary`.
+   - Giữ nguyên toàn bộ **tool schemas, `serverInfo`, `instructions`, 6 MCP Prompts, `completion/complete`, resource `rea://evidence/{evidence_id}` và Evidence records** của `morluto/rea`.
+   - Bổ sung 3 cloud helper cho môi trường GitHub Actions từ xa: `upload_binary`, `open_binary_url`, `update_rea`.
+2. **Đa phiên ổn định & Không timeout Cloudflare 524**:
+   - Gateway giữ phiên bền vững với upstream `rea`, tự động khôi phục khi gặp `404` / `"Session not found"` và tự động mở lại file gần nhất.
+   - Hỗ trợ **Adaptive SSE Keepalive**: mọi `tools/call` nhanh `< 20s` trả JSON gọn nhẹ; tác vụ nặng `> 20s` (VD: phân tích Ghidra 12.2 / JADX / Apktool) tự nâng cấp sang SSE phát `: keepalive` mỗi 15s khi client chấp nhận `text/event-stream`.
+3. **Đầy đủ bộ công cụ & Providers chính thức theo `morluto/rea` README**:
+   - **Native & Decompilation:** JDK 25 + Ghidra 12.2 (lưu `.gzf` checkpoints qua `REA_GHIDRA_CHECKPOINT_DIR`, không cài Kuna/Hopper nên `auto` không bị `ambiguous`), Rizin `0.9.1`, `binutils-multiarch` (`objdump`/`readelf`/`strings`), `gdb`, `yara`, `pwntools`.
+   - **Android & DEX:** `jadx-headless-mcp` `0.8.0` (đã xác minh SHA-256), `apktool`, `adb`.
+   - **WASM / JS / Network / Signals / SQLite:** WABT `1.0.42`, Wakaru `1.14.0`, `tshark` + `capinfos`, `sigrok-cli`, `mitmproxy` `12.3.1`, Node `24.x` (`DatabaseSync` `limits`), plus skill `reverse-engineer-anything`.
+
+---
+
+## Chạy cục bộ & Kiểm thử Rust Gateway
 
 ```bash
+# Build bản release của gateway/CLI Rust
 cargo build --release
-./target/release/rea-mcp doctor --json
-./target/release/rea-mcp inspect bin/AWSS3
-./target/release/rea-mcp decompile bin/AWSS3 --target 0xc304 --provider auto
+
+# Kiểm tra định dạng, Clippy & toàn bộ test suite
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# Chạy gateway Rust nối vào `morluto/rea` đang cài cục bộ
+./target/release/rea-mcp serve \
+  --host 127.0.0.1 \
+  --port 8787 \
+  --upstream-primary \
+  --upstream-rea-bin "$(command -v rea)" \
+  --upstream-port 8766
 ```
 
 ---
 
-## Cấu hình Secrets & Variables trên GitHub Repo
+## Workflows GitHub Actions
 
-Vào **GitHub Repo → Settings → Secrets and variables → Actions**:
-* **Secret `GH_PAT`** *(đã bật)*: để nối ca gối đầu 0s gap và trigger rollout tự động khi có commit mới từ `1llu50ry/Decompile`.
-* **Secret `MCP_AUTH_TOKEN`** *(khuyên dùng nếu mở public riêng tư)*: Bearer token bảo vệ `/mcp` và `/metrics`.
-* **URL cố định miễn phí** *(tùy chọn)*: đặt `NGROK_AUTHTOKEN` + `NGROK_DOMAIN` (hoặc `CLOUDFLARED_TUNNEL_TOKEN` + `PUBLIC_MCP_URL`) để URL không đổi giữa các ca.
-* **Variables điều khiển**: `MCP_247_ENABLED` (`true`/`false`), `DECOMPILE_AUTO_UPDATE` (`true`/`false`).
+* [`.github/workflows/rea-mcp.yml`](.github/workflows/rea-mcp.yml): Cài đủ RE providers trên `ubuntu-24.04`, chạy `rea doctor`, khởi động `rea-mcp --upstream-primary` + `morluto/rea`, xuất URL qua tunnel vào nhánh `mcp-live` (`mcp-live/connection.json`, `service: "morluto/rea"`) và bàn giao ca zero-downtime.
+* [`.github/workflows/rea-update.yml`](.github/workflows/rea-update.yml): Tự động kiểm tra bản `rea-agents` mới trên npm mỗi 6 giờ, kiểm định qua `rea mcp doctor --json` trên Node 24.x và kích hoạt rollout sang `rea-mcp.yml`.
+* [`.github/workflows/rea-ci.yml`](.github/workflows/rea-ci.yml): Chạy `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` và `cargo test`.

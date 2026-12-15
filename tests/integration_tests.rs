@@ -939,3 +939,222 @@ async fn test_update_rea_check_and_validation() {
     let err_sc = extract_tool_content(&invalid);
     assert_eq!(err_sc["error"]["code"], "invalid_input");
 }
+
+#[tokio::test]
+async fn test_upstream_primary_preserves_genuine_rea_tools_and_completions() {
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    struct PrimaryMockState {
+        calls: Mutex<Vec<String>>,
+        evict_jsonrpc_once: AtomicUsize,
+        opened_paths: Mutex<Vec<String>>,
+    }
+
+    async fn mock_rea(
+        axum::extract::State(st): axum::extract::State<Arc<PrimaryMockState>>,
+        _headers: HeaderMap,
+        Json(req): Json<Value>,
+    ) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        st.calls.lock().await.push(method.clone());
+
+        match method.as_str() {
+            "initialize" => {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {
+                                "tools": {},
+                                "prompts": {},
+                                "resources": {},
+                                "completions": {}
+                            },
+                            "serverInfo": { "name": "rea", "version": "7.1.0" },
+                            "instructions": "Genuine REA instructions"
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert("mcp-session-id", HeaderValue::from_static("up-primary-1"));
+                resp
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "open_binary",
+                            "description": "Genuine morluto/rea open_binary",
+                            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } }
+                        },
+                        {
+                            "name": "binary_session",
+                            "description": "Genuine morluto/rea binary_session",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "list_procedures",
+                            "description": "Genuine morluto/rea list_procedures",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "procedure_pseudo_code",
+                            "description": "Genuine morluto/rea procedure_pseudo_code",
+                            "inputSchema": { "type": "object", "properties": { "procedure": { "type": "string" } } }
+                        }
+                    ]
+                }
+            }))
+            .into_response(),
+            "completion/complete" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "completion": { "values": ["investigate_app"], "hasMore": false }
+                }
+            }))
+            .into_response(),
+            "tools/call" => {
+                let tname = req["params"]["name"].as_str().unwrap_or("");
+                let args = &req["params"]["arguments"];
+                if tname == "open_binary" {
+                    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                        st.opened_paths.lock().await.push(p.to_string());
+                    }
+                }
+                if tname == "binary_session" && st.evict_jsonrpc_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Return JSON-RPC error payload with "Session not found" inside error.message
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "Session not found" }
+                    }))
+                    .into_response();
+                }
+                assert!(args.get("backend").is_none(), "gateway helper 'backend' arg must be stripped");
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("genuine:{tname}") }],
+                        "structuredContent": { "tool": tname, "genuine": true },
+                        "isError": false
+                    }
+                }))
+                .into_response()
+            }
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+        }
+    }
+
+    let mock_state = Arc::new(PrimaryMockState {
+        calls: Mutex::new(Vec::new()),
+        evict_jsonrpc_once: AtomicUsize::new(0),
+        opened_paths: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .route("/mcp", post(mock_rea))
+        .with_state(Arc::clone(&mock_state));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp, None, Some(awss3_path()));
+    cfg.upstream_primary = true;
+    cfg.upstream_mcp_url = Some(format!("http://{up_addr}/mcp"));
+    let (base, gw_state) = spawn_http_server(cfg).await;
+
+    // Preload skipped in upstream_primary mode
+    assert!(gw_state.default_loaded_binary().is_none());
+
+    let mut client = McpHttpClient::new(format!("{base}/mcp"), None, 30).unwrap();
+    let init = client.initialize("primary-test").await.unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "rea");
+    assert_eq!(init["result"]["serverInfo"]["version"], "7.1.0");
+    assert_eq!(init["result"]["instructions"], "Genuine REA instructions");
+    assert!(init["result"]["capabilities"]["completions"].is_object());
+
+    let tools_resp = client.list_tools().await.unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["name"], "open_binary");
+    let pseudo_spec = tools
+        .iter()
+        .find(|t| t["name"] == "procedure_pseudo_code")
+        .unwrap();
+    assert_eq!(
+        pseudo_spec["description"],
+        "Genuine morluto/rea procedure_pseudo_code"
+    );
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"upload_binary"));
+    assert!(names.contains(&"open_binary_url"));
+    assert!(names.contains(&"update_rea"));
+    assert!(!names.contains(&"ghidra_status"));
+    assert!(!names.contains(&"read_bytes"));
+
+    let (_, comp_res) = client
+        .rpc(
+            "completion/complete",
+            Some(json!({ "ref": { "type": "ref/prompt", "name": "investigate_app" }, "argument": { "name": "target", "value": "app" } })),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        comp_res["result"]["completion"]["values"][0],
+        "investigate_app"
+    );
+
+    // Stripped backend arg & unshadowed genuine routing
+    let pseudo_res = extract_tool_content(
+        &client
+            .call_tool(
+                "procedure_pseudo_code",
+                json!({ "procedure": "main", "backend": "upstream" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pseudo_res["genuine"], true);
+    assert_eq!(pseudo_res["tool"], "procedure_pseudo_code");
+
+    // Upload routes directly to upstream open_binary, then Session not found JSON-RPC error triggers re-init + auto reopen
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x7fELFdummy-elf");
+    let up_res = extract_tool_content(
+        &client
+            .call_tool(
+                "upload_binary",
+                json!({ "filename": "demo.so", "content_base64": b64 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(up_res["structuredContent"]["tool"], "open_binary");
+    assert_eq!(up_res["structuredContent"]["genuine"], true);
+
+    let bs_res =
+        extract_tool_content(&client.call_tool("binary_session", json!({})).await.unwrap());
+    assert_eq!(bs_res["tool"], "binary_session");
+    assert_eq!(bs_res["genuine"], true);
+    assert!(
+        mock_state.opened_paths.lock().await.len() >= 2,
+        "expected initial open_binary plus auto-reopen after upstream session eviction"
+    );
+}
