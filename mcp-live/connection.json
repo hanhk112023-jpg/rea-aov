@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": "https://luther-kids-intl-excited.trycloudflare.com/mcp",
-  "health_url": "https://luther-kids-intl-excited.trycloudflare.com/health",
+  "url": "https://consensus-olive-aware-have.trycloudflare.com/mcp",
+  "health_url": "https://consensus-olive-aware-have.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 285,
   "started_at": "2026-12-15T17:00:54Z",
-  "heartbeat_at": "2026-12-15T17:30:35Z",
+  "heartbeat_at": "2026-12-15T17:32:11Z",
   "expires_at": "2026-12-15T22:25:54Z"
 }
