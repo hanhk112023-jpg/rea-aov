@@ -1,17 +1,7 @@
 {
-  "service": "1llu50ry/Decompile",
-  "url": "https://lounge-benchmark-multimedia-shut.trycloudflare.com/mcp",
-  "health_url": "https://lounge-benchmark-multimedia-shut.trycloudflare.com/healthz",
-  "dashboard_url": "https://lounge-benchmark-multimedia-shut.trycloudflare.com/dashboard",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "49531853134",
-  "decompile_commit": "e40f12bd97f1",
-  "decompile_target_commit": "e40f12bd97f1",
-  "decompile_update_fallback": false,
-  "started_at": "2026-12-15T11:45:11Z",
-  "heartbeat_at": "2026-12-15T16:51:17Z",
-  "expires_at": "2026-12-15T17:10:11Z"
+  "updated": "2026-12-15T16:51:35Z"
 }
