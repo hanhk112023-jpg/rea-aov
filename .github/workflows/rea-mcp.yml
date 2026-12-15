@@ -223,9 +223,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ needs.watchdog.outputs.decompile_sha }}
+          key: v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ needs.watchdog.outputs.decompile_sha }}
           restore-keys: |
-            v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-
+            v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-
 
       - name: Build or load 1llu50ry/Decompile Docker image
         id: build_img
@@ -250,19 +250,46 @@ jobs:
             cp "$GITHUB_WORKSPACE/scripts/patch-decompile-http.mjs" "$OVERLAY_DIR/patch-decompile-http.mjs"
             cat << 'EOF' > "$OVERLAY_DIR/Dockerfile"
           ARG BASE_IMAGE=decompile-mcp:raw
-          FROM ${BASE_IMAGE}
-          USER root
+          FROM ${BASE_IMAGE} AS upstream
+
+          FROM node:26-trixie-slim
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends dumb-init curl ca-certificates gdb lldb \
+              && curl -fsSL -o /tmp/r2.deb https://github.com/radareorg/radare2/releases/download/6.2.6/radare2_6.2.6_amd64.deb \
+              && curl -fsSL -o /tmp/r2g.deb https://github.com/radareorg/r2ghidra/releases/download/6.2.6/r2ghidra_6.2.6_amd64.deb \
+              && apt-get install -y --no-install-recommends /tmp/r2.deb /tmp/r2g.deb \
+              && rm -f /tmp/r2.deb /tmp/r2g.deb \
+              && rm -rf /var/lib/apt/lists/*
+
+          WORKDIR /app
+          COPY --from=upstream /app /app
           COPY patch-decompile-http.mjs /tmp/patch-decompile-http.mjs
-          RUN node /tmp/patch-decompile-http.mjs /app/dist/index.js \
+          RUN node /tmp/patch-decompile-http.mjs /app/dist/index.js /app/dist/native-r2.js \
               && node --check /app/dist/index.js \
+              && node --check /app/dist/native-r2.js \
               && rm -f /tmp/patch-decompile-http.mjs \
               && node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db"); db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;"); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("Unexpected skills count: " + n); console.log("Converted skills.db to DELETE mode; skills=" + n);' \
               && rm -f /app/db/skills.db-wal /app/db/skills.db-shm \
               && chmod 0444 /app/db/skills.db \
               && mkdir -p /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory \
               && chown node:node /app /app/db /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory
+
           USER node
-          RUN node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db", { readOnly: true }); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("RO skills check failed: " + n); console.log("RO verify skills.db as node OK; skills=" + n);'
+          RUN node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db", { readOnly: true }); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("RO skills check failed: " + n); console.log("RO verify skills.db as node OK; skills=" + n);' \
+              && r2 -q -c "Lc" - | grep -qi ghidra \
+              && gdb --version | head -1 \
+              && lldb --version
+
+          ENV MCP_TRANSPORT=http \
+              MCP_HTTP_HOST=0.0.0.0 \
+              MCP_HTTP_PORT=7777 \
+              NODE_ENV=production
+          EXPOSE 7777
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+            CMD node -e "require('node:http').get('http://127.0.0.1:7777/healthz', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+          ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+          CMD ["node", "dist/index.js"]
           EOF
             DOCKER_BUILDKIT=1 docker build --build-arg BASE_IMAGE="$src_img" -t decompile-mcp:live "$OVERLAY_DIR"
             rm -rf "$OVERLAY_DIR"
@@ -274,7 +301,7 @@ jobs:
             local hdr_file="$3"
             local body_file="$4"
             local -a args=(
-              -sS --max-time 15
+              -sS --max-time 45
               -D "$hdr_file" -o "$body_file" -w '%{http_code}'
               -H "Content-Type: application/json"
               -H "Accept: application/json, text/event-stream"
@@ -299,6 +326,7 @@ jobs:
               -e MCP_HTTP_PORT=7777 \
               -e MCP_CODE_HARNESS=0 \
               -e MCP_FS_ALLOW=/samples \
+              -v "${GITHUB_WORKSPACE}/bin:/samples:ro" \
               decompile-mcp:live >/dev/null
 
             local ok=0
@@ -323,6 +351,11 @@ jobs:
             local stats_payload='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_stats","arguments":{}}}'
             local sandbox_payload='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"file_summary","arguments":{"path":"/etc/passwd"}}}'
             local hub_payload='{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hub_connect","arguments":{"id":"smoke","transport":"stdio","cmd":"/bin/true"}}}'
+            local r2_ver_payload='{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"r2_version","arguments":{}}}'
+            local gdb_ver_payload='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gdb_version","arguments":{}}}'
+            local lldb_ver_payload='{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lldb_version","arguments":{}}}'
+            local r2_dec_payload='{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"r2_decompile","arguments":{"path":"/samples/AWSS3","addr":"0xc304"}}}'
+            local r2_esc_payload='{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"r2_cmd","arguments":{"path":"/samples/AWSS3","cmd":"s 0; !id"}}}'
 
             # Session 1: initialize + notifications/initialized + tools/list
             local code sid1 sid2
@@ -382,6 +415,53 @@ jobs:
               return 1
             fi
 
+            # CLI RE binaries: r2_version, gdb_version, lldb_version
+            code=$(mcp_post "$sid1" "$r2_ver_payload" "$tmp_dir/s1_r2v.hdr" "$tmp_dir/s1_r2v.body")
+            if [ "$code" != "200" ] || ! grep -q '6\.2\.6' "$tmp_dir/s1_r2v.body"; then
+              echo "::warning::Smoke r2_version failed (HTTP $code)"
+              cat "$tmp_dir/s1_r2v.body" || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+            code=$(mcp_post "$sid1" "$gdb_ver_payload" "$tmp_dir/s1_gdbv.hdr" "$tmp_dir/s1_gdbv.body")
+            if [ "$code" != "200" ] || ! grep -q 'GNU gdb' "$tmp_dir/s1_gdbv.body"; then
+              echo "::warning::Smoke gdb_version failed (HTTP $code)"
+              cat "$tmp_dir/s1_gdbv.body" || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+            code=$(mcp_post "$sid1" "$lldb_ver_payload" "$tmp_dir/s1_lldbv.hdr" "$tmp_dir/s1_lldbv.body")
+            if [ "$code" != "200" ] || ! grep -q 'lldb version' "$tmp_dir/s1_lldbv.body"; then
+              echo "::warning::Smoke lldb_version failed (HTTP $code)"
+              cat "$tmp_dir/s1_lldbv.body" || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Live r2ghidra decompile on /samples/AWSS3 @ 0xc304
+            code=$(mcp_post "$sid1" "$r2_dec_payload" "$tmp_dir/s1_r2d.hdr" "$tmp_dir/s1_r2d.body")
+            if [ "$code" != "200" ] || grep -q '"isError":true' "$tmp_dir/s1_r2d.body" || ! grep -qE '_serverUdidStatus|objc_' "$tmp_dir/s1_r2d.body"; then
+              echo "::warning::Smoke r2_decompile on AWSS3 failed (HTTP $code)"
+              cat "$tmp_dir/s1_r2d.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Shell escape check on r2_cmd
+            code=$(mcp_post "$sid1" "$r2_esc_payload" "$tmp_dir/s1_r2esc.hdr" "$tmp_dir/s1_r2esc.body")
+            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_r2esc.body"; then
+              echo "::warning::Smoke r2_cmd shell escape check failed (HTTP $code)"
+              cat "$tmp_dir/s1_r2esc.body" || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
             # Sandbox check: file_summary(/etc/passwd) must be denied
             code=$(mcp_post "$sid1" "$sandbox_payload" "$tmp_dir/s1_sb.hdr" "$tmp_dir/s1_sb.body")
             if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_sb.body" || ! grep -qi 'sandbox denied' "$tmp_dir/s1_sb.body"; then
@@ -413,7 +493,7 @@ jobs:
               return 1
             fi
 
-            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, skills.db, sandbox, hardened block, 404 verified)"
+            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, skills.db, r2ghidra/gdb/lldb, sandbox, hardened block, 404 verified)"
             return 0
           }
 
@@ -483,7 +563,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ steps.build_img.outputs.commit }}
+          key: v3-decompile-re-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ steps.build_img.outputs.commit }}
 
       - name: Install tunnel binaries
         shell: bash
