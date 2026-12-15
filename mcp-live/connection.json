@@ -1,15 +1,15 @@
 {
-  "url": "https://cloudy-steady-seller-tuition.trycloudflare.com/mcp",
-  "health_url": "https://cloudy-steady-seller-tuition.trycloudflare.com/health",
+  "url": "https://jackets-inherited-cologne-shorter.trycloudflare.com/mcp",
+  "health_url": "https://jackets-inherited-cologne-shorter.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "49414542249",
+  "run_id": "49461893601",
   "rea_agents_version": "7.1.0",
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
-  "started_at": "2026-12-14T23:02:38Z",
-  "heartbeat_at": "2026-12-15T04:18:49Z",
-  "expires_at": "2026-12-15T04:27:38Z"
+  "started_at": "2026-12-15T04:19:24Z",
+  "heartbeat_at": "2026-12-15T04:19:41Z",
+  "expires_at": "2026-12-15T09:44:24Z"
 }
