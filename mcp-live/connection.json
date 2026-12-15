@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "49500351323",
-  "updated": "2026-12-15T08:57:51Z"
+  "service": "1llu50ry/Decompile",
+  "url": "https://yrs-migration-revised-analysis.trycloudflare.com/mcp",
+  "health_url": "https://yrs-migration-revised-analysis.trycloudflare.com/healthz",
+  "dashboard_url": "https://yrs-migration-revised-analysis.trycloudflare.com/dashboard",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "49502630226",
+  "decompile_commit": "e40f12bd97f1",
+  "decompile_target_commit": "e40f12bd97f1",
+  "decompile_update_fallback": false,
+  "started_at": "2026-12-15T09:00:00Z",
+  "heartbeat_at": "2026-12-15T09:00:09Z",
+  "expires_at": "2026-12-15T14:25:00Z"
 }
