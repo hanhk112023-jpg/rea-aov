@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://seats-best-diamond-desktop.trycloudflare.com/mcp",
-  "health_url": "https://seats-best-diamond-desktop.trycloudflare.com/health",
+  "url": "https://accessible-bras-historical-silk.trycloudflare.com/mcp",
+  "health_url": "https://accessible-bras-historical-silk.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "49595693532",
+  "run_id": "49661324038",
   "rea_agents_version": "7.1.0",
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
   "tools_count": 285,
-  "started_at": "2026-12-15T17:00:54Z",
-  "heartbeat_at": "2026-12-15T22:21:21Z",
-  "expires_at": "2026-12-15T22:25:54Z"
+  "started_at": "2026-12-15T22:21:04Z",
+  "heartbeat_at": "2026-12-15T22:21:34Z",
+  "expires_at": "2026-12-16T03:46:04Z"
 }
