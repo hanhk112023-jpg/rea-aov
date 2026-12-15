@@ -256,9 +256,13 @@ jobs:
           RUN node /tmp/patch-decompile-http.mjs /app/dist/index.js \
               && node --check /app/dist/index.js \
               && rm -f /tmp/patch-decompile-http.mjs \
+              && node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db"); db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;"); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("Unexpected skills count: " + n); console.log("Converted skills.db to DELETE mode; skills=" + n);' \
+              && rm -f /app/db/skills.db-wal /app/db/skills.db-shm \
+              && chmod 0444 /app/db/skills.db \
               && mkdir -p /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory \
-              && chown node:node /app /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory
+              && chown node:node /app /app/db /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory
           USER node
+          RUN node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/app/db/skills.db", { readOnly: true }); const n = db.prepare("SELECT COUNT(*) AS c FROM skills").get().c; db.close(); if (!n || n < 100) throw new Error("RO skills check failed: " + n); console.log("RO verify skills.db as node OK; skills=" + n);'
           EOF
             DOCKER_BUILDKIT=1 docker build --build-arg BASE_IMAGE="$src_img" -t decompile-mcp:live "$OVERLAY_DIR"
             rm -rf "$OVERLAY_DIR"
@@ -294,6 +298,7 @@ jobs:
               -e MCP_HTTP_HOST=0.0.0.0 \
               -e MCP_HTTP_PORT=7777 \
               -e MCP_CODE_HARNESS=0 \
+              -e MCP_FS_ALLOW=/samples \
               decompile-mcp:live >/dev/null
 
             local ok=0
@@ -316,6 +321,8 @@ jobs:
             local notif_payload='{"jsonrpc":"2.0","method":"notifications/initialized"}'
             local list_payload='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
             local stats_payload='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_stats","arguments":{}}}'
+            local sandbox_payload='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"file_summary","arguments":{"path":"/etc/passwd"}}}'
+            local hub_payload='{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hub_connect","arguments":{"id":"smoke","transport":"stdio","cmd":"/bin/true"}}}'
 
             # Session 1: initialize + notifications/initialized + tools/list
             local code sid1 sid2
@@ -341,7 +348,7 @@ jobs:
               return 1
             fi
 
-            # Session 2: fresh initialize + notifications/initialized + db_stats
+            # Session 2: fresh initialize + notifications/initialized + db_stats (must load skills.db)
             code=$(mcp_post "" "$init_payload" "$tmp_dir/s2_init.hdr" "$tmp_dir/s2_init.body")
             sid2=$(grep -i '^mcp-session-id:' "$tmp_dir/s2_init.hdr" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r' || true)
             if [ "$code" != "200" ] || [ -z "$sid2" ] || [ "$sid2" = "$sid1" ] || ! grep -qE '"protocolVersion"|"serverInfo"' "$tmp_dir/s2_init.body"; then
@@ -355,7 +362,7 @@ jobs:
 
             mcp_post "$sid2" "$notif_payload" "$tmp_dir/s2_notif.hdr" "$tmp_dir/s2_notif.body" >/dev/null
             code=$(mcp_post "$sid2" "$stats_payload" "$tmp_dir/s2_call.hdr" "$tmp_dir/s2_call.body")
-            if [ "$code" != "200" ] || ! grep -q 'db_stats' "$tmp_dir/s2_call.body"; then
+            if [ "$code" != "200" ] || ! grep -q 'skills:' "$tmp_dir/s2_call.body" || grep -q 'No DB at' "$tmp_dir/s2_call.body"; then
               echo "::warning::Smoke Session 2 db_stats failed (HTTP $code)"
               cat "$tmp_dir/s2_call.body" || true
               docker logs --tail 50 decompile-smoke || true
@@ -364,11 +371,33 @@ jobs:
               return 1
             fi
 
-            # Session 1 still alive after Session 2
+            # Session 1 still alive after Session 2 + skills.db loaded
             code=$(mcp_post "$sid1" "$stats_payload" "$tmp_dir/s1_call.hdr" "$tmp_dir/s1_call.body")
-            if [ "$code" != "200" ] || ! grep -q 'db_stats' "$tmp_dir/s1_call.body"; then
+            if [ "$code" != "200" ] || ! grep -q 'skills:' "$tmp_dir/s1_call.body" || grep -q 'No DB at' "$tmp_dir/s1_call.body"; then
               echo "::warning::Smoke Session 1 reuse after Session 2 failed (HTTP $code)"
               cat "$tmp_dir/s1_call.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Sandbox check: file_summary(/etc/passwd) must be denied
+            code=$(mcp_post "$sid1" "$sandbox_payload" "$tmp_dir/s1_sb.hdr" "$tmp_dir/s1_sb.body")
+            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_sb.body" || ! grep -qi 'sandbox denied' "$tmp_dir/s1_sb.body"; then
+              echo "::warning::Smoke sandbox check failed (HTTP $code)"
+              cat "$tmp_dir/s1_sb.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Hardened RCE block check: hub_connect stdio must be disabled
+            code=$(mcp_post "$sid1" "$hub_payload" "$tmp_dir/s1_hub.hdr" "$tmp_dir/s1_hub.body")
+            if [ "$code" != "200" ] || ! grep -q '"isError":true' "$tmp_dir/s1_hub.body" || ! grep -qi 'disabled in hardened public mode' "$tmp_dir/s1_hub.body"; then
+              echo "::warning::Smoke hardened RCE check failed (HTTP $code)"
+              cat "$tmp_dir/s1_hub.body" || true
               docker logs --tail 50 decompile-smoke || true
               docker rm -f decompile-smoke >/dev/null 2>&1 || true
               rm -rf "$tmp_dir"
@@ -384,7 +413,7 @@ jobs:
               return 1
             fi
 
-            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, 404 verified)"
+            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, skills.db, sandbox, hardened block, 404 verified)"
             return 0
           }
 

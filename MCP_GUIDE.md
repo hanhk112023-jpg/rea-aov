@@ -61,10 +61,10 @@ curl -sf https://raw.githubusercontent.com/hanhk112023-jpg/rea-aov/mcp-live/mcp-
   curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
     -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$MCP" >/dev/null
 
-  # 3. Gọi tool (ví dụ triage /samples/AWSS3)
+  # 3. Gọi tool (ví dụ triage /samples/AWSS3; Streamable HTTP trả về SSE `data: ...`)
   curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: $SID" \
     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_binary","arguments":{"path":"/samples/AWSS3"}}}' \
-    "$MCP" | jq .
+    "$MCP" | sed -n 's/^data: //p' | jq .
   ```
 
 ---
@@ -76,12 +76,12 @@ curl -sf https://raw.githubusercontent.com/hanhk112023-jpg/rea-aov/mcp-live/mcp-
 * **Parser đa định dạng:** `pe_parse`, `macho_parse`, `elf_parse`, `dex_parse`, `wasm_parse`, `pyinstaller_toc`, `har_summary`, `sqlite_inspect`, `elf_notes`, `ips_parse`, `dotnet`/`il2cpp`/`asar`/`gguf`/`go`/`pdb`/`dwarf`
 * **Quét chữ ký, entropy, packer, shellcode & crypto:** `aob_scan`, `signature_make`, `entropy_scan`, `string_extract`, `hash_identify`, `upx_detect`, `upx_unpack`, `shellcode_scan`, `shellcode_xor_decode`, `dllhijack_scan`
 
-### 3.2. Kho tri thức 6.000+ Skills & Source Archives (SQLite FTS5 + BM25)
-* **Tìm kiếm tài liệu kỹ thuật & mã nguồn:** `bm25_search`, `search_skills`, `read_skill`, `list_skills`, `db_search`, `grep_sources`, `read_source`, `get_file_tree`, `search_by_engine`, `search_by_game`, `skill_stats`
+### 3.2. Kho tri thức 6.000+ Skills (SQLite FTS5)
+* **Tìm kiếm tài liệu kỹ thuật chính trên server:** `db_search` *(FTS5 + BM25 trực tiếp trên `db/skills.db`)*, `db_stats`, `search_skills`, `read_skill`, `list_skills`, `skill_stats`, `search_by_engine`, `search_by_game` *(lưu ý: `bm25_search` / `grep_sources` dùng cho thư mục `skills/` thô khi chạy local)*
 * **Phân tích offset & bảo mật chống phân tích:** `find_offset`, `extract_offsets`, `export_offsets`, `offset_diff`, `offset_merge`, `sig_validate_cross_build`, `ac_risk_report`, `research_technique`
 
 ### 3.3. Hub kết nối & Điều phối nhiều Agent (Agent Mesh)
-* **MCP Hub:** `hub_connect`, `hub_call`, `hub_consensus_call`, `hub_list`, `hub_disconnect`, `smart_decompile` *(kết nối thêm các backend MCP ngoài như IDA/Ghidra/x64dbg nếu bạn tự host)*
+* **MCP Hub:** `hub_connect` *(trên server công khai chỉ cho phép HTTP/HTTPS ngoài localhost)*, `hub_call`, `hub_consensus_call`, `hub_list`, `hub_disconnect`, `smart_decompile`
 * **Agent Mesh:** `mesh_agent_register`, `mesh_send`, `mesh_read`, `mesh_task_create`, `mesh_task_update`, `mesh_task_vote`, `mesh_kb_set`, `mesh_kb_get`, `mesh_lock_acquire`
 
 ### 3.4. Prompts & Workflows mẫu
@@ -89,9 +89,10 @@ Lấy danh sách qua `prompts/list` và lấy nội dung qua `prompts/get` (ho�
 
 ---
 
-## 4. Lưu ý bảo mật & Sandbox trên server public 24/7
+## 4. Lưu ý bảo mật, Sandbox & Multi-session trên server public 24/7
 
-* **Giới hạn đọc file (`MCP_FS_ALLOW=/samples`):** Thư mục `bin/` của repo (gồm `/samples/AWSS3`) được gắn read-only vào `/samples` trong container; mọi tool đọc file ngoài `/samples` sẽ bị chặn bởi sandbox.
-* **Tắt code-execution harness (`MCP_CODE_HARNESS=0`):** Tool thực thi JS `run` bị tắt mặc định trên endpoint công khai để tránh RCE.
-* **Rate limit theo user:** Bật `MCP_RATE_LIMIT_PER_USER=1` (`30` req/giây theo token/IP) và chạy container không root (`--cap-drop=ALL`, `no-new-privileges`, `pids-limit=256`, RAM giới hạn `6G`).
+* **Hỗ trợ nhiều phiên đồng thời:** Server HTTP hỗ trợ nhiều client/session kết nối cùng lúc thông qua header `Mcp-Session-Id` (session không hợp lệ hoặc đã đóng sẽ trả HTTP `404`).
+* **Giới hạn đọc file (`MCP_FS_ALLOW=/samples`):** Thư mục `bin/` của repo (gồm `/samples/AWSS3`) được gắn read-only vào `/samples` trong container; toàn bộ tool đọc file (bao gồm `file_summary`, `analyze_binary`, `pe_parse`, `offset_diff`, v.v.) đều bị chặn ngoài `/samples`.
+* **Chế độ cứng hóa công khai (`MCP_CODE_HARNESS=0`):** Tắt tool thực thi JS `run`, đồng thời chặn các tool thực thi lệnh host / xuất file local / SSRF (`install_re_backend`, `launch_re_backend`, `ida_run_script`, `ghidra_run_script`, `fakepdb_run`, `re_http_call`, `memory_export`, `training_jsonl_export`, và `hub_connect` chế độ `stdio`/localhost).
+* **Rate limit & Container không root:** Bật `MCP_RATE_LIMIT_PER_USER=1` (`30` req/giây theo token/IP), chạy container không root (`--cap-drop=ALL`, `no-new-privileges`, `pids-limit=256`, RAM giới hạn `6G`).
 * **Bảo vệ `/mcp`:** Nếu đặt Secret `MCP_AUTH_TOKEN`, toàn bộ `/mcp` và `/metrics` bắt buộc phải có `Authorization: Bearer <token>`; riêng `/healthz` luôn mở.
