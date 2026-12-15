@@ -223,9 +223,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v1-decompile-img-${{ needs.watchdog.outputs.decompile_sha }}
+          key: v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ needs.watchdog.outputs.decompile_sha }}
           restore-keys: |
-            v1-decompile-img-
+            v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-
 
       - name: Build or load 1llu50ry/Decompile Docker image
         id: build_img
@@ -238,13 +238,57 @@ jobs:
           set -euo pipefail
           IMG_TAR="$RUNNER_TEMP/decompile-image.tar.zst"
           SRC_DIR="$RUNNER_TEMP/decompile-src"
+          OVERLAY_DIR="$RUNNER_TEMP/decompile-overlay"
           FALLBACK="false"
           ACTUAL_SHA="$TARGET_SHA"
           LOADED=0
 
+          wrap_image() {
+            local src_img="$1"
+            rm -rf "$OVERLAY_DIR"
+            mkdir -p "$OVERLAY_DIR"
+            cp "$GITHUB_WORKSPACE/scripts/patch-decompile-http.mjs" "$OVERLAY_DIR/patch-decompile-http.mjs"
+            cat << 'EOF' > "$OVERLAY_DIR/Dockerfile"
+          ARG BASE_IMAGE=decompile-mcp:raw
+          FROM ${BASE_IMAGE}
+          USER root
+          COPY patch-decompile-http.mjs /tmp/patch-decompile-http.mjs
+          RUN node /tmp/patch-decompile-http.mjs /app/dist/index.js \
+              && node --check /app/dist/index.js \
+              && rm -f /tmp/patch-decompile-http.mjs \
+              && mkdir -p /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory \
+              && chown node:node /app /app/.agent-mesh /app/.audit /app/.cache /app/.index-cache /app/.memory
+          USER node
+          EOF
+            DOCKER_BUILDKIT=1 docker build --build-arg BASE_IMAGE="$src_img" -t decompile-mcp:live "$OVERLAY_DIR"
+            rm -rf "$OVERLAY_DIR"
+          }
+
+          mcp_post() {
+            local sid="$1"
+            local payload="$2"
+            local hdr_file="$3"
+            local body_file="$4"
+            local -a args=(
+              -sS --max-time 15
+              -D "$hdr_file" -o "$body_file" -w '%{http_code}'
+              -H "Content-Type: application/json"
+              -H "Accept: application/json, text/event-stream"
+            )
+            if [ -n "$sid" ]; then
+              args+=(-H "Mcp-Session-Id: $sid")
+            fi
+            curl "${args[@]}" -d "$payload" "http://127.0.0.1:17777/mcp" || echo "000"
+          }
+
           smoke_test_image() {
+            local tmp_dir="$RUNNER_TEMP/smoke-http"
+            rm -rf "$tmp_dir"
+            mkdir -p "$tmp_dir"
             docker rm -f decompile-smoke >/dev/null 2>&1 || true
             docker run -d --name decompile-smoke --init \
+              --cap-drop=ALL \
+              --security-opt=no-new-privileges \
               -p 127.0.0.1:17777:7777 \
               -e MCP_TRANSPORT=http \
               -e MCP_HTTP_HOST=0.0.0.0 \
@@ -261,34 +305,103 @@ jobs:
               sleep 1
             done
             if [ "$ok" -ne 1 ]; then
-              docker logs --tail 40 decompile-smoke || true
+              echo "::warning::Smoke /healthz failed"
+              docker logs --tail 50 decompile-smoke || true
               docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
               return 1
             fi
 
-            local init_resp
-            init_resp=$(curl -sf --max-time 10 \
-              -H "Content-Type: application/json" \
-              -H "Accept: application/json, text/event-stream" \
-              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}' \
-              "http://127.0.0.1:17777/mcp" || true)
-            docker rm -f decompile-smoke >/dev/null 2>&1 || true
-            if echo "$init_resp" | grep -qE '"protocolVersion"|"serverInfo"'; then
-              return 0
+            local init_payload='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}'
+            local notif_payload='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            local list_payload='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+            local stats_payload='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_stats","arguments":{}}}'
+
+            # Session 1: initialize + notifications/initialized + tools/list
+            local code sid1 sid2
+            code=$(mcp_post "" "$init_payload" "$tmp_dir/s1_init.hdr" "$tmp_dir/s1_init.body")
+            sid1=$(grep -i '^mcp-session-id:' "$tmp_dir/s1_init.hdr" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r' || true)
+            if [ "$code" != "200" ] || [ -z "$sid1" ] || ! grep -qE '"protocolVersion"|"serverInfo"' "$tmp_dir/s1_init.body"; then
+              echo "::warning::Smoke Session 1 initialize failed (HTTP $code, sid=$sid1)"
+              cat "$tmp_dir/s1_init.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
             fi
-            echo "Smoke initialize unexpected response: $init_resp"
-            return 1
+
+            mcp_post "$sid1" "$notif_payload" "$tmp_dir/s1_notif.hdr" "$tmp_dir/s1_notif.body" >/dev/null
+            code=$(mcp_post "$sid1" "$list_payload" "$tmp_dir/s1_list.hdr" "$tmp_dir/s1_list.body")
+            if [ "$code" != "200" ] || ! grep -q '"tools"' "$tmp_dir/s1_list.body"; then
+              echo "::warning::Smoke Session 1 tools/list failed (HTTP $code)"
+              cat "$tmp_dir/s1_list.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Session 2: fresh initialize + notifications/initialized + db_stats
+            code=$(mcp_post "" "$init_payload" "$tmp_dir/s2_init.hdr" "$tmp_dir/s2_init.body")
+            sid2=$(grep -i '^mcp-session-id:' "$tmp_dir/s2_init.hdr" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r' || true)
+            if [ "$code" != "200" ] || [ -z "$sid2" ] || [ "$sid2" = "$sid1" ] || ! grep -qE '"protocolVersion"|"serverInfo"' "$tmp_dir/s2_init.body"; then
+              echo "::warning::Smoke Session 2 initialize failed (HTTP $code, sid1=$sid1, sid2=$sid2)"
+              cat "$tmp_dir/s2_init.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            mcp_post "$sid2" "$notif_payload" "$tmp_dir/s2_notif.hdr" "$tmp_dir/s2_notif.body" >/dev/null
+            code=$(mcp_post "$sid2" "$stats_payload" "$tmp_dir/s2_call.hdr" "$tmp_dir/s2_call.body")
+            if [ "$code" != "200" ] || ! grep -q 'db_stats' "$tmp_dir/s2_call.body"; then
+              echo "::warning::Smoke Session 2 db_stats failed (HTTP $code)"
+              cat "$tmp_dir/s2_call.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Session 1 still alive after Session 2
+            code=$(mcp_post "$sid1" "$stats_payload" "$tmp_dir/s1_call.hdr" "$tmp_dir/s1_call.body")
+            if [ "$code" != "200" ] || ! grep -q 'db_stats' "$tmp_dir/s1_call.body"; then
+              echo "::warning::Smoke Session 1 reuse after Session 2 failed (HTTP $code)"
+              cat "$tmp_dir/s1_call.body" || true
+              docker logs --tail 50 decompile-smoke || true
+              docker rm -f decompile-smoke >/dev/null 2>&1 || true
+              rm -rf "$tmp_dir"
+              return 1
+            fi
+
+            # Unknown session returns HTTP 404
+            code=$(mcp_post "nonexistent-smoke-id" "$list_payload" "$tmp_dir/s404.hdr" "$tmp_dir/s404.body")
+            docker rm -f decompile-smoke >/dev/null 2>&1 || true
+            rm -rf "$tmp_dir"
+            if [ "$code" != "404" ]; then
+              echo "::warning::Smoke unknown session expected HTTP 404, got HTTP $code"
+              return 1
+            fi
+
+            echo "Smoke test passed (sid1=$sid1, sid2=$sid2, 404 verified)"
+            return 0
           }
 
           if [ "$CACHE_HIT" = "true" ] && [ -s "$IMG_TAR" ]; then
             echo "Loading cached 1llu50ry/Decompile image (${TARGET_SHA})..."
             if zstd -dc "$IMG_TAR" | docker load && docker image inspect decompile-mcp:live >/dev/null 2>&1; then
-              LOADED=1
+              if smoke_test_image; then
+                LOADED=1
+              else
+                echo "::warning::Cached image failed smoke test; rebuilding from source..."
+                rm -f "$IMG_TAR"
+              fi
             fi
           fi
 
           if [ "$LOADED" -eq 0 ]; then
-            rm -rf "$SRC_DIR" "$IMG_TAR"
+            rm -rf "$SRC_DIR"
             echo "Sparse-cloning 1llu50ry/Decompile (${TARGET_REF})..."
             build_ok=0
             if git init "$SRC_DIR" \
@@ -299,24 +412,31 @@ jobs:
               && git -C "$SRC_DIR" fetch --depth=1 --filter=blob:none origin "$TARGET_REF" \
               && git -C "$SRC_DIR" checkout FETCH_HEAD; then
               ACTUAL_SHA=$(git -C "$SRC_DIR" rev-parse --short=12 HEAD)
-              echo "Checked out commit $ACTUAL_SHA; building Docker image..."
-              if DOCKER_BUILDKIT=1 docker build -t decompile-mcp:live "$SRC_DIR" && smoke_test_image; then
+              echo "Checked out commit $ACTUAL_SHA; building base + overlay Docker image..."
+              if DOCKER_BUILDKIT=1 docker build -t decompile-mcp:raw "$SRC_DIR" \
+                && wrap_image decompile-mcp:raw \
+                && smoke_test_image; then
                 build_ok=1
+                rm -f "$IMG_TAR"
                 docker save decompile-mcp:live | zstd -T0 -1 -o "$IMG_TAR"
                 ls -lh "$IMG_TAR"
               fi
             fi
             rm -rf "$SRC_DIR"
+            docker rmi -f decompile-mcp:raw >/dev/null 2>&1 || true
 
             if [ "$build_ok" -ne 1 ]; then
               echo "::warning::Source build or smoke test failed; checking fallback..."
               FALLBACK="true"
-              rm -f "$IMG_TAR"
-              if [ -n "${CACHE_HIT}" ] && docker image inspect decompile-mcp:live >/dev/null 2>&1; then
+              if [ -s "$IMG_TAR" ] && zstd -dc "$IMG_TAR" | docker load && smoke_test_image; then
                 ACTUAL_SHA="cached-fallback"
+                rm -f "$IMG_TAR"
               else
+                rm -f "$IMG_TAR"
                 docker pull ghcr.io/1llu50ry/decompile:latest
-                docker tag ghcr.io/1llu50ry/decompile:latest decompile-mcp:live
+                docker tag ghcr.io/1llu50ry/decompile:latest decompile-mcp:raw
+                wrap_image decompile-mcp:raw
+                docker rmi -f decompile-mcp:raw >/dev/null 2>&1 || true
                 ACTUAL_SHA="ghcr-latest"
                 smoke_test_image
               fi
@@ -334,7 +454,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/decompile-image.tar.zst
-          key: v1-decompile-img-${{ steps.build_img.outputs.commit }}
+          key: v2-decompile-img-${{ hashFiles('scripts/patch-decompile-http.mjs') }}-${{ steps.build_img.outputs.commit }}
 
       - name: Install tunnel binaries
         shell: bash
@@ -374,8 +494,18 @@ jobs:
         run: |
           set -uo pipefail
           rm -f "$RUNNER_TEMP/decompile-image.tar.zst" || true
-          mkdir -p "$RUNNER_TEMP/decompile-cache" "$RUNNER_TEMP/decompile-audit" "$RUNNER_TEMP/decompile-mesh"
-          chmod 777 "$RUNNER_TEMP/decompile-cache" "$RUNNER_TEMP/decompile-audit" "$RUNNER_TEMP/decompile-mesh"
+          mkdir -p \
+            "$RUNNER_TEMP/decompile-cache" \
+            "$RUNNER_TEMP/decompile-audit" \
+            "$RUNNER_TEMP/decompile-mesh" \
+            "$RUNNER_TEMP/decompile-memory" \
+            "$RUNNER_TEMP/decompile-index-cache"
+          chmod 777 \
+            "$RUNNER_TEMP/decompile-cache" \
+            "$RUNNER_TEMP/decompile-audit" \
+            "$RUNNER_TEMP/decompile-mesh" \
+            "$RUNNER_TEMP/decompile-memory" \
+            "$RUNNER_TEMP/decompile-index-cache"
 
           RUN_MINS="${RUN_MINUTES:-325}"
           if [ "$RUN_MINS" -gt 340 ]; then RUN_MINS=340; fi
@@ -415,6 +545,8 @@ jobs:
               -v "${RUNNER_TEMP}/decompile-cache:/app/.cache"
               -v "${RUNNER_TEMP}/decompile-audit:/app/.audit"
               -v "${RUNNER_TEMP}/decompile-mesh:/app/.agent-mesh"
+              -v "${RUNNER_TEMP}/decompile-memory:/app/.memory"
+              -v "${RUNNER_TEMP}/decompile-index-cache:/app/.index-cache"
             )
             if [ -n "${MCP_AUTH_TOKEN:-}" ]; then
               docker_args+=(-e "MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN}")
