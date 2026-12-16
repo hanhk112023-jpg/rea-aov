@@ -94,10 +94,12 @@ Không bị che (shadow) bất kỳ tool lõi nào — toàn bộ schema, mô t�
 
 ### 2.2. Cloud Helper Tools (chỉ 3 tool cổng từ xa)
 
+*(Gateway Rust hỗ trợ HTTP body & file tối đa **1 GiB**; riêng qua Cloudflare Tunnel mỗi request `POST /mcp` bị Cloudflare edge giới hạn tối đa **100 MB** ~73 MB raw base64 — với file >70 MB, dùng **`open_binary_url`** để server tự tải hoặc gửi nhiều chunk bằng `upload_binary` kèm `append: true`.)*
+
 | Tool | Tham số chính | Mục đích |
 |---|---|---|
-| `upload_binary` | `filename`*, `content_base64`*, `open` (`true`) | Upload binary/APK/WASM/DB/JS/pcap tối đa 200 MB lên server và tự gọi `open_binary` của `morluto/rea`. |
-| `open_binary_url` | `url`*, `filename` | Server tự tải file qua HTTP/HTTPS về workspace rồi mở bằng `open_binary` của `morluto/rea`. |
+| `upload_binary` | `filename`*, `content_base64`*, `open` (`true`), `append` (`false`), `upload_id`, `provider_id` | Upload binary/APK/WASM/DB/JS/pcap tối đa **1 GiB** (`append: true` + `upload_id` để ghép nhiều chunk vượt giới hạn 100 MB của Cloudflare) rồi mở qua `open_binary` của `morluto/rea`. |
+| `open_binary_url` | `url`*, `filename`, `headers`, `open` (`true`), `provider_id` | Server tự stream & tải thẳng file từ HTTP/HTTPS URL về workspace (tối đa **1 GiB**, bỏ qua hoàn toàn giới hạn body từ client/Cloudflare) rồi mở bằng `open_binary`. |
 | `update_rea` | `version` (`"latest"`), `check_only` (`false`) | Kiểm tra bản `rea-agents` mới trên npm hoặc nâng cấp + `rea mcp doctor` + hot-reload tại chỗ. |
 
 ### 2.3. Các tool chủ lực của `morluto/rea` hay dùng
@@ -152,9 +154,21 @@ curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/
 
 ## 4. Ví dụ JSON gọi Tool thực tế
 
-* **Upload binary & mở trực tiếp qua `morluto/rea` (`upload_binary`):**
+* **Để server REA tự tải file trực tiếp từ URL của bạn (`open_binary_url`, không lo giới hạn 100 MB từ Cloudflare):**
   ```json
-  { "filename": "sample.bin", "content_base64": "<BASE64>", "open": true }
+  {
+    "url": "https://your-server.example.com/app.apk",
+    "filename": "app.apk",
+    "headers": { "Authorization": "Bearer YOUR_DOWNLOAD_TOKEN" },
+    "open": true
+  }
+  ```
+* **Upload binary qua MCP (tối đa ~70 MB trong 1 request qua Cloudflare; file lớn hơn dùng `open_binary_url` hoặc chia chunk với `append: true`):**
+  ```json
+  // Chunk 1 (chưa mở ngay)
+  { "filename": "big.bin", "upload_id": "job1", "content_base64": "<BASE64_PART1>", "append": false, "open": false }
+  // Chunk cuối (ghép xong và mở bằng Ghidra/provider)
+  { "filename": "big.bin", "upload_id": "job1", "content_base64": "<BASE64_PART2>", "append": true, "open": true, "provider_id": "auto" }
   ```
 * **Mở file sẵn trong workspace bằng Ghidra 12.2 (`open_binary`):**
   ```json

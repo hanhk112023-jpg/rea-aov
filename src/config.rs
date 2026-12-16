@@ -31,6 +31,8 @@ pub struct ServerConfig {
     pub upstream_rea_bin: Option<PathBuf>,
     pub upstream_port: u16,
     pub upstream_primary: bool,
+    pub max_body_bytes: usize,
+    pub max_upload_bytes: usize,
     pub npm_registry_url: Option<String>,
 }
 
@@ -59,6 +61,16 @@ impl Default for ServerConfig {
         let npm_registry_url = std::env::var("REA_NPM_REGISTRY_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let max_body_mb: usize = std::env::var("REA_MAX_BODY_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .max(4);
+        let max_upload_mb: usize = std::env::var("REA_MAX_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .max(1);
 
         Self {
             host: "127.0.0.1".to_string(),
@@ -84,6 +96,8 @@ impl Default for ServerConfig {
                 .ok()
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            max_body_bytes: max_body_mb.saturating_mul(1024 * 1024),
+            max_upload_bytes: max_upload_mb.saturating_mul(1024 * 1024),
             npm_registry_url,
         }
     }

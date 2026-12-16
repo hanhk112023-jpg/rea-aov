@@ -679,15 +679,24 @@ jobs:
                 if [ -n "$base" ]; then
                   PUBLIC_URL="${base}/mcp"
                   HEALTH_URL="${base}/health"
+                  local reachable=0
                   for j in $(seq 1 8); do
                     if curl -sf --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
                       echo "Tier 3 quick tunnel active & reachable (attempt $attempt, probe $j): $PUBLIC_URL"
-                      return 0
+                      reachable=1
+                      break
                     fi
                     sleep 3
                   done
-                  echo "Tier 3 quick tunnel active (attempt $attempt): $PUBLIC_URL"
-                  return 0
+                  if [ "$reachable" -eq 1 ]; then
+                    return 0
+                  fi
+                  if [ "$attempt" -eq 8 ]; then
+                    echo "Tier 3 quick tunnel active on final attempt ($attempt): $PUBLIC_URL"
+                    return 0
+                  fi
+                  echo "Quick tunnel $PUBLIC_URL did not pass external health probe on attempt $attempt; retrying..."
+                  break
                 fi
                 sleep 2
               done

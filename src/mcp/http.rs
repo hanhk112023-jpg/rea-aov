@@ -3,7 +3,7 @@ use crate::mcp::types::{JsonRpcRequest, JsonRpcResponse};
 use crate::mcp::McpServerState;
 use async_stream::stream;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,11 +22,13 @@ pub fn build_router(state: Arc<McpServerState>) -> Router {
         .allow_methods(Any)
         .allow_headers(Any)
         .expose_headers([HeaderName::from_static("mcp-session-id")]);
+    let max_body_bytes = state.config.max_body_bytes;
 
     Router::new()
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
         .with_state(state)
 }
@@ -282,6 +284,10 @@ async fn health_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_
         "default_binary": default_bin,
         "ghidra": ghidra,
         "upstream": upstream,
+        "limits": {
+            "max_body_bytes": state.config.max_body_bytes,
+            "max_upload_bytes": state.config.max_upload_bytes
+        },
         "cache": state.cache.stats()
     }))
 }

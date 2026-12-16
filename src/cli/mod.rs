@@ -80,6 +80,10 @@ pub enum Commands {
         upstream_port: u16,
         #[arg(long, default_value_t = false, env = "REA_UPSTREAM_PRIMARY")]
         upstream_primary: bool,
+        #[arg(long, default_value_t = 1024, env = "REA_MAX_BODY_MB")]
+        max_body_mb: usize,
+        #[arg(long, default_value_t = 1024, env = "REA_MAX_UPLOAD_MB")]
+        max_upload_mb: usize,
     },
 
     /// Talk to a running Streamable HTTP MCP server
@@ -217,6 +221,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
             upstream_rea_bin,
             upstream_port,
             upstream_primary,
+            max_body_mb,
+            max_upload_mb,
         } => {
             let defaults = ServerConfig::default();
             let resolved_cache_dir = cache_dir.unwrap_or(defaults.cache_dir);
@@ -254,6 +260,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), ReaError> {
                 upstream_rea_bin: upstream_rea_bin.or(defaults.upstream_rea_bin),
                 upstream_port,
                 upstream_primary: upstream_primary || defaults.upstream_primary,
+                max_body_bytes: max_body_mb.max(4).saturating_mul(1024 * 1024),
+                max_upload_bytes: max_upload_mb.max(1).saturating_mul(1024 * 1024),
                 npm_registry_url: defaults.npm_registry_url,
             };
 

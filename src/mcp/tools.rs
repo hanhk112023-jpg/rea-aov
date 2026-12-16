@@ -17,8 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
-
 pub enum ToolOutcome {
     LocalValue(Value),
     RawMcpEnvelope(Value),
@@ -28,25 +26,31 @@ pub fn tool_catalog() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
             name: "upload_binary",
-            description: "Upload a binary or target file (base64) directly over MCP to analyze/decompile remotely without committing to git.",
+            description: "Upload a binary or target file (base64, up to 1 GiB; for files >70 MB over Cloudflare's 100 MB per-request cap, send chunks with append=true or use open_binary_url).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "Safe filename (e.g. app.dylib, libil2cpp.so, sample.apk)" },
-                    "content_base64": { "type": "string", "description": "Base64-encoded file bytes (max 200 MB)" },
-                    "open": { "type": "boolean", "default": true }
+                    "content_base64": { "type": "string", "description": "Base64-encoded file or chunk bytes (max 1 GiB total file size)" },
+                    "open": { "type": "boolean", "default": true, "description": "Open target immediately via open_binary (set false on intermediate chunks or when staging auxiliary files like SQLite/PCAP)" },
+                    "append": { "type": "boolean", "default": false, "description": "When true, appends bytes to the previous upload for the same filename/upload_id instead of overwriting" },
+                    "upload_id": { "type": "string", "description": "Optional identifier grouping multi-chunk upload_binary calls" },
+                    "provider_id": { "type": "string", "description": "Optional morluto/rea provider_id (e.g. 'auto', 'ghidra', 'jadx') when open=true" }
                 },
                 "required": ["filename", "content_base64"]
             }),
         },
         McpToolSpec {
             name: "open_binary_url",
-            description: "Download a binary or target file from an HTTP/HTTPS URL into the server workspace and open it for analysis.",
+            description: "Have the REA server download a binary or target file directly from an HTTP/HTTPS URL (up to 1 GiB, bypassing client/Cloudflare request body limits) and optionally open it.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP or HTTPS download URL" },
-                    "filename": { "type": "string", "description": "Optional filename override" }
+                    "filename": { "type": "string", "description": "Optional filename override" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional HTTP request headers map (e.g. {\"Authorization\": \"Bearer ...\"})" },
+                    "open": { "type": "boolean", "default": true, "description": "Open target immediately via open_binary (set false to only download and return the server path)" },
+                    "provider_id": { "type": "string", "description": "Optional morluto/rea provider_id (e.g. 'auto', 'ghidra', 'jadx') when open=true" }
                 },
                 "required": ["url"]
             }),
@@ -251,25 +255,31 @@ pub fn cloud_helper_catalog() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
             name: "upload_binary",
-            description: "Upload a binary or target file (base64) directly over MCP to analyze/decompile remotely without committing to git.",
+            description: "Upload a binary or target file (base64, up to 1 GiB; for files >70 MB over Cloudflare's 100 MB per-request cap, send chunks with append=true or use open_binary_url).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string", "description": "Safe filename (e.g. app.dylib, libil2cpp.so, sample.apk)" },
-                    "content_base64": { "type": "string", "description": "Base64-encoded file bytes (max 200 MB)" },
-                    "open": { "type": "boolean", "default": true }
+                    "content_base64": { "type": "string", "description": "Base64-encoded file or chunk bytes (max 1 GiB total file size)" },
+                    "open": { "type": "boolean", "default": true, "description": "Open target immediately via open_binary (set false on intermediate chunks or when staging auxiliary files like SQLite/PCAP)" },
+                    "append": { "type": "boolean", "default": false, "description": "When true, appends bytes to the previous upload for the same filename/upload_id instead of overwriting" },
+                    "upload_id": { "type": "string", "description": "Optional identifier grouping multi-chunk upload_binary calls" },
+                    "provider_id": { "type": "string", "description": "Optional morluto/rea provider_id (e.g. 'auto', 'ghidra', 'jadx') when open=true" }
                 },
                 "required": ["filename", "content_base64"]
             }),
         },
         McpToolSpec {
             name: "open_binary_url",
-            description: "Download a binary or target file from an HTTP/HTTPS URL into the server workspace and open it for analysis.",
+            description: "Have the REA server download a binary or target file directly from an HTTP/HTTPS URL (up to 1 GiB, bypassing client/Cloudflare request body limits) and optionally open it.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP or HTTPS download URL" },
-                    "filename": { "type": "string", "description": "Optional filename override" }
+                    "filename": { "type": "string", "description": "Optional filename override" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional HTTP request headers map (e.g. {\"Authorization\": \"Bearer ...\"})" },
+                    "open": { "type": "boolean", "default": true, "description": "Open target immediately via open_binary (set false to only download and return the server path)" },
+                    "provider_id": { "type": "string", "description": "Optional morluto/rea provider_id (e.g. 'auto', 'ghidra', 'jadx') when open=true" }
                 },
                 "required": ["url"]
             }),
@@ -351,39 +361,107 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+fn compute_file_sha256(path: &Path) -> Result<(String, u64), ReaError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn store_and_open_target(
     state: &McpServerState,
     session_id: &str,
     filename: &str,
     bytes: &[u8],
     open_now: bool,
+    append: bool,
+    upload_id: Option<&str>,
+    provider_id: Option<&str>,
 ) -> Result<Value, ReaError> {
+    let max_upload = state.config.max_upload_bytes;
     if bytes.is_empty() {
         return Err(ReaError::InvalidInput("uploaded file is empty".to_string()));
     }
-    if bytes.len() > MAX_UPLOAD_BYTES {
-        return Err(ReaError::InvalidInput(format!(
-            "file size {} exceeds limit {} bytes",
-            bytes.len(),
-            MAX_UPLOAD_BYTES
-        )));
-    }
     std::fs::create_dir_all(&state.upload_dir_canon)?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let sha = hex::encode(hasher.finalize());
     let safe_name = sanitize_filename(filename);
-    let dest: PathBuf = state
-        .upload_dir_canon
-        .join(format!("{}_{}", &sha[..12], safe_name));
-    std::fs::write(&dest, bytes)?;
+    let track_key = match upload_id {
+        Some(id) => format!("id:{id}:{safe_name}"),
+        None => format!("sess:{session_id}:{safe_name}"),
+    };
+
+    let (dest, sha, total_size) = if append {
+        let prev_path = state
+            .upload_tracks
+            .get(&track_key)
+            .map(|p| p.value().clone())
+            .ok_or_else(|| {
+                ReaError::InvalidInput(format!(
+                    "cannot append: no active upload found for '{}' (send initial chunk with append=false first)",
+                    upload_id.unwrap_or(&safe_name)
+                ))
+            })?;
+        let prev_len = std::fs::metadata(&prev_path)?.len() as usize;
+        let combined_len = prev_len.saturating_add(bytes.len());
+        if combined_len > max_upload {
+            return Err(ReaError::InvalidInput(format!(
+                "total uploaded size {combined_len} exceeds limit {max_upload} bytes"
+            )));
+        }
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&prev_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+        }
+        let (sha, total_size) = compute_file_sha256(&prev_path)?;
+        let final_dest: PathBuf =
+            state
+                .upload_dir_canon
+                .join(format!("{}_{}", &sha[..12], safe_name));
+        if prev_path != final_dest {
+            std::fs::rename(&prev_path, &final_dest)?;
+        }
+        state.upload_tracks.insert(track_key, final_dest.clone());
+        (final_dest, sha, total_size)
+    } else {
+        if bytes.len() > max_upload {
+            return Err(ReaError::InvalidInput(format!(
+                "file size {} exceeds limit {} bytes",
+                bytes.len(),
+                max_upload
+            )));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha = hex::encode(hasher.finalize());
+        let dest: PathBuf = state
+            .upload_dir_canon
+            .join(format!("{}_{}", &sha[..12], safe_name));
+        std::fs::write(&dest, bytes)?;
+        state.upload_tracks.insert(track_key, dest.clone());
+        (dest, sha, bytes.len() as u64)
+    };
 
     if !open_now {
         return Ok(json!({
             "uploaded": true,
+            "appended": append,
+            "upload_id": upload_id,
             "path": dest.display().to_string(),
             "sha256": sha,
-            "size": bytes.len()
+            "chunk_bytes": bytes.len(),
+            "size": total_size
         }));
     }
 
@@ -392,7 +470,7 @@ async fn store_and_open_target(
     } else {
         "auto"
     };
-    open_target_path(state, session_id, &dest, backend).await
+    open_target_path_with_provider(state, session_id, &dest, backend, provider_id).await
 }
 
 async fn open_target_path(
@@ -401,16 +479,30 @@ async fn open_target_path(
     path: &Path,
     backend: &str,
 ) -> Result<Value, ReaError> {
+    open_target_path_with_provider(state, session_id, path, backend, None).await
+}
+
+async fn open_target_path_with_provider(
+    state: &McpServerState,
+    session_id: &str,
+    path: &Path,
+    backend: &str,
+    provider_id: Option<&str>,
+) -> Result<Value, ReaError> {
     if backend == "upstream" {
         let up = state.upstream.as_ref().ok_or_else(|| {
             ReaError::InvalidInput("upstream morluto/rea server not configured".to_string())
         })?;
+        let mut open_args = json!({ "path": path.to_string_lossy() });
+        if let Some(pid) = provider_id.filter(|p| !p.is_empty() && *p != "upstream") {
+            open_args["provider_id"] = Value::String(pid.to_string());
+        }
         let res = up
             .forward_rpc(
                 "tools/call",
                 Some(json!({
                     "name": "open_binary",
-                    "arguments": { "path": path.to_string_lossy() }
+                    "arguments": open_args
                 })),
                 Duration::from_secs(600),
             )
@@ -637,11 +729,24 @@ async fn dispatch_tool_inner(
                 ReaError::InvalidInput("missing 'content_base64' argument".to_string())
             })?;
             let open_now = get_bool(&args, "open", true);
+            let append = get_bool(&args, "append", false);
+            let upload_id = get_str(&args, "upload_id");
+            let provider_id = get_str(&args, "provider_id");
             let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(cleaned.as_bytes())
                 .map_err(|e| ReaError::InvalidInput(format!("invalid base64 payload: {e}")))?;
-            let val = store_and_open_target(state, session_id, filename, &bytes, open_now).await?;
+            let val = store_and_open_target(
+                state,
+                session_id,
+                filename,
+                &bytes,
+                open_now,
+                append,
+                upload_id,
+                provider_id,
+            )
+            .await?;
             Ok(ToolOutcome::LocalValue(val))
         }
 
@@ -660,13 +765,33 @@ async fn dispatch_tool_inner(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("downloaded.bin");
             let filename = get_str(&args, "filename").unwrap_or(inferred_name);
+            let open_now = get_bool(&args, "open", true);
+            let provider_id = get_str(&args, "provider_id");
+
+            let mut req_headers = reqwest::header::HeaderMap::new();
+            if let Some(hdrs) = args.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in hdrs {
+                    let v_str = v.as_str().ok_or_else(|| {
+                        ReaError::InvalidInput(format!("header '{k}' value must be a string"))
+                    })?;
+                    let hname =
+                        reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                            ReaError::InvalidInput(format!("invalid header name '{k}': {e}"))
+                        })?;
+                    let hval = reqwest::header::HeaderValue::from_str(v_str).map_err(|e| {
+                        ReaError::InvalidInput(format!("invalid header value for '{k}': {e}"))
+                    })?;
+                    req_headers.insert(hname, hval);
+                }
+            }
 
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
+                .timeout(Duration::from_secs(600))
                 .build()
                 .map_err(|e| ReaError::Internal(format!("http client init failed: {e}")))?;
-            let resp = client
+            let mut resp = client
                 .get(url)
+                .headers(req_headers)
                 .send()
                 .await
                 .map_err(|e| ReaError::Internal(format!("download failed: {e}")))?;
@@ -676,18 +801,80 @@ async fn dispatch_tool_inner(
                     resp.status()
                 )));
             }
+            let max_upload = state.config.max_upload_bytes;
             if let Some(len) = resp.content_length() {
-                if len as usize > MAX_UPLOAD_BYTES {
+                if len as usize > max_upload {
                     return Err(ReaError::InvalidInput(format!(
-                        "remote file size {len} exceeds max {MAX_UPLOAD_BYTES} bytes"
+                        "remote file size {len} exceeds max {max_upload} bytes"
                     )));
                 }
             }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| ReaError::Internal(format!("download body failed: {e}")))?;
-            let val = store_and_open_target(state, session_id, filename, &bytes, true).await?;
+
+            std::fs::create_dir_all(&state.upload_dir_canon)?;
+            let safe_name = sanitize_filename(filename);
+            let tmp_path: PathBuf =
+                state
+                    .upload_dir_canon
+                    .join(format!(".dl_{}_{}", uuid::Uuid::new_v4(), safe_name));
+            let mut hasher = Sha256::new();
+            let mut total_size: usize = 0;
+            {
+                use std::io::Write;
+                let mut tmp_file = std::fs::File::create(&tmp_path)?;
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    ReaError::Internal(format!("download body failed: {e}"))
+                })? {
+                    total_size = total_size.saturating_add(chunk.len());
+                    if total_size > max_upload {
+                        drop(tmp_file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(ReaError::InvalidInput(format!(
+                            "remote file size {total_size} exceeds max {max_upload} bytes"
+                        )));
+                    }
+                    hasher.update(&chunk);
+                    if let Err(e) = tmp_file.write_all(&chunk) {
+                        drop(tmp_file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(e.into());
+                    }
+                }
+                tmp_file.flush()?;
+            }
+            if total_size == 0 {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ReaError::InvalidInput(
+                    "downloaded file is empty".to_string(),
+                ));
+            }
+            let sha = hex::encode(hasher.finalize());
+            let dest: PathBuf =
+                state
+                    .upload_dir_canon
+                    .join(format!("{}_{}", &sha[..12], safe_name));
+            std::fs::rename(&tmp_path, &dest)?;
+            state
+                .upload_tracks
+                .insert(format!("url:{session_id}:{safe_name}"), dest.clone());
+
+            if !open_now {
+                return Ok(ToolOutcome::LocalValue(json!({
+                    "downloaded": true,
+                    "path": dest.display().to_string(),
+                    "sha256": sha,
+                    "size": total_size
+                })));
+            }
+
+            let backend = if state.config.upstream_primary {
+                "upstream"
+            } else {
+                "auto"
+            };
+            let val =
+                open_target_path_with_provider(state, session_id, &dest, backend, provider_id)
+                    .await?;
             Ok(ToolOutcome::LocalValue(val))
         }
 

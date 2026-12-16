@@ -1158,3 +1158,205 @@ async fn test_upstream_primary_preserves_genuine_rea_tools_and_completions() {
         "expected initial open_binary plus auto-reopen after upstream session eviction"
     );
 }
+
+#[tokio::test]
+async fn test_large_body_limit_chunked_upload_and_open_binary_url() {
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use tokio::sync::Mutex;
+
+    struct LargeMockState {
+        opens: Mutex<Vec<Value>>,
+    }
+
+    async fn mock_rea(
+        axum::extract::State(st): axum::extract::State<Arc<LargeMockState>>,
+        _headers: HeaderMap,
+        Json(req): Json<Value>,
+    ) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "rea", "version": "7.1.0" }
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert("mcp-session-id", HeaderValue::from_static("up-large-1"));
+                resp
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "open_binary",
+                        "description": "open",
+                        "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } }
+                    }]
+                }
+            }))
+            .into_response(),
+            "tools/call" => {
+                let args = req["params"]["arguments"].clone();
+                if req["params"]["name"].as_str() == Some("open_binary") {
+                    st.opens.lock().await.push(args);
+                }
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "opened" }],
+                        "structuredContent": { "opened": true },
+                        "isError": false
+                    }
+                }))
+                .into_response()
+            }
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+        }
+    }
+
+    let expected_url_payload = vec![0x4au8; 3 * 1024 * 1024];
+    let expected_url_sha = hex::encode(Sha256::digest(&expected_url_payload));
+    let url_bytes_arc = Arc::new(expected_url_payload);
+
+    let mock_state = Arc::new(LargeMockState {
+        opens: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .route("/mcp", post(mock_rea))
+        .with_state(Arc::clone(&mock_state))
+        .route(
+            "/artifact.bin",
+            get({
+                let data = Arc::clone(&url_bytes_arc);
+                move |headers: HeaderMap| {
+                    let data = Arc::clone(&data);
+                    async move {
+                        let ok = headers.get("x-auth-test").and_then(|v| v.to_str().ok())
+                            == Some("secret123");
+                        if !ok {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (StatusCode::OK, (*data).clone()).into_response()
+                    }
+                }
+            }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp, None, None);
+    cfg.upstream_primary = true;
+    cfg.upstream_mcp_url = Some(format!("http://{up_addr}/mcp"));
+    let (base, _gw) = spawn_http_server(cfg).await;
+
+    let mut client = McpHttpClient::new(format!("{base}/mcp"), None, 60).unwrap();
+    client.initialize("large-body-test").await.unwrap();
+
+    // 1. Single 5 MiB binary (>6.7 MiB JSON body, well past Axum's default 2 MiB limit)
+    let big5 = vec![0x5au8; 5 * 1024 * 1024];
+    let big5_sha = hex::encode(Sha256::digest(&big5));
+    let big5_b64 = base64::engine::general_purpose::STANDARD.encode(&big5);
+    let r1 = extract_tool_content(
+        &client
+            .call_tool(
+                "upload_binary",
+                json!({ "filename": "big5.bin", "content_base64": big5_b64, "open": false }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r1["uploaded"], true);
+    assert_eq!(r1["size"], 5 * 1024 * 1024);
+    assert_eq!(r1["sha256"], big5_sha);
+
+    // 2. Chunked upload (2 MiB + 2 MiB = 4 MiB) with upload_id, append=true, and provider_id
+    let c1 = vec![0x11u8; 2 * 1024 * 1024];
+    let c2 = vec![0x22u8; 2 * 1024 * 1024];
+    let mut combined = Vec::with_capacity(c1.len() + c2.len());
+    combined.extend_from_slice(&c1);
+    combined.extend_from_slice(&c2);
+    let combined_sha = hex::encode(Sha256::digest(&combined));
+
+    let u1 = extract_tool_content(
+        &client
+            .call_tool(
+                "upload_binary",
+                json!({
+                    "filename": "chunked.bin",
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode(&c1),
+                    "upload_id": "big1",
+                    "append": false,
+                    "open": false
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(u1["size"], 2 * 1024 * 1024);
+
+    let u2 = extract_tool_content(
+        &client
+            .call_tool(
+                "upload_binary",
+                json!({
+                    "filename": "chunked.bin",
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode(&c2),
+                    "upload_id": "big1",
+                    "append": true,
+                    "open": true,
+                    "provider_id": "ghidra"
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(u2["structuredContent"]["opened"], true);
+
+    let opens = mock_state.opens.lock().await;
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0]["provider_id"], "ghidra");
+    let opened_path = opens[0]["path"].as_str().unwrap();
+    let on_disk = std::fs::read(opened_path).unwrap();
+    assert_eq!(on_disk.len(), 4 * 1024 * 1024);
+    assert_eq!(hex::encode(Sha256::digest(&on_disk)), combined_sha);
+
+    // 3. Streaming open_binary_url with custom header (open: false)
+    let dl = extract_tool_content(
+        &client
+            .call_tool(
+                "open_binary_url",
+                json!({
+                    "url": format!("http://{up_addr}/artifact.bin"),
+                    "headers": { "x-auth-test": "secret123" },
+                    "open": false
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(dl["downloaded"], true);
+    assert_eq!(dl["size"], 3 * 1024 * 1024);
+    assert_eq!(dl["sha256"], expected_url_sha);
+}
