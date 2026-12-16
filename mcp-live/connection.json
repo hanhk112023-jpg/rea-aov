@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": null,
-  "health_url": null,
+  "url": "https://astronomy-improved-bow-white.trycloudflare.com/mcp",
+  "health_url": "https://astronomy-improved-bow-white.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 285,
   "started_at": "2026-12-16T15:43:26Z",
-  "heartbeat_at": "2026-12-16T18:03:37Z",
+  "heartbeat_at": "2026-12-16T18:10:43Z",
   "expires_at": "2026-12-16T21:08:26Z"
 }
