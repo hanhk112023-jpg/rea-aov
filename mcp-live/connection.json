@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://ntsc-casinos-sees-outsourcing.trycloudflare.com/mcp",
-  "health_url": "https://ntsc-casinos-sees-outsourcing.trycloudflare.com/health",
+  "url": "https://gentleman-cases-parliamentary-peas.trycloudflare.com/mcp",
+  "health_url": "https://gentleman-cases-parliamentary-peas.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "49661324038",
+  "run_id": "49711459710",
   "rea_agents_version": "7.1.0",
   "rea_target_version": "7.1.0",
   "rea_update_fallback": false,
   "tools_count": 285,
-  "started_at": "2026-12-15T22:21:04Z",
-  "heartbeat_at": "2026-12-16T03:37:48Z",
-  "expires_at": "2026-12-16T03:46:04Z"
+  "started_at": "2026-12-16T03:40:35Z",
+  "heartbeat_at": "2026-12-16T03:41:06Z",
+  "expires_at": "2026-12-16T09:05:35Z"
 }
