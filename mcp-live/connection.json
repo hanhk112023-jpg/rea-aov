@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": "https://surely-investor-fellow-exercise.trycloudflare.com/mcp",
-  "health_url": "https://surely-investor-fellow-exercise.trycloudflare.com/health",
+  "url": null,
+  "health_url": null,
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-17T19:30:21Z",
-  "heartbeat_at": "2026-12-17T19:38:19Z",
+  "heartbeat_at": "2026-12-17T19:55:36Z",
   "expires_at": "2026-12-18T00:55:21Z"
 }
