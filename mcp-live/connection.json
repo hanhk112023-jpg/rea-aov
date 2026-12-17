@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "50071663548",
-  "updated": "2026-12-17T19:36:49Z"
+  "service": "morluto/rea",
+  "url": "https://surely-investor-fellow-exercise.trycloudflare.com/mcp",
+  "health_url": "https://surely-investor-fellow-exercise.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "50138112239",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-17T19:30:21Z",
+  "heartbeat_at": "2026-12-17T19:38:19Z",
+  "expires_at": "2026-12-18T00:55:21Z"
 }
