@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": null,
-  "health_url": null,
+  "url": "https://contributor-arabic-introduction-regulated.trycloudflare.com/mcp",
+  "health_url": "https://contributor-arabic-introduction-regulated.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-18T16:37:26Z",
-  "heartbeat_at": "2026-12-18T19:13:13Z",
+  "heartbeat_at": "2026-12-18T19:20:04Z",
   "expires_at": "2026-12-18T22:02:26Z"
 }
