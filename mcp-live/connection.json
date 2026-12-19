@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://tulsa-spokesman-dry-republican.trycloudflare.com/mcp",
-  "health_url": "https://tulsa-spokesman-dry-republican.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "50436047268",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-19T03:14:08Z",
-  "heartbeat_at": "2026-12-19T06:04:12Z",
-  "expires_at": "2026-12-19T08:39:08Z"
+  "updated": "2026-12-19T06:09:16Z"
 }
