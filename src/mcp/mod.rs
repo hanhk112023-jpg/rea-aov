@@ -31,12 +31,16 @@ pub struct McpSession {
     pub client_name: Option<String>,
 }
 
+const MAX_SESSIONS: usize = 500;
+const SESSION_TTL_HOURS: i64 = 6;
+
 #[derive(Debug)]
 pub struct ServerMetrics {
     pub started_at: DateTime<Utc>,
     pub requests_total: AtomicU64,
     pub tool_calls_total: AtomicU64,
     pub errors_total: AtomicU64,
+    pub upstream_errors_total: AtomicU64,
 }
 
 impl Default for ServerMetrics {
@@ -46,6 +50,7 @@ impl Default for ServerMetrics {
             requests_total: AtomicU64::new(0),
             tool_calls_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
+            upstream_errors_total: AtomicU64::new(0),
         }
     }
 }
@@ -131,8 +136,21 @@ impl McpServerState {
         id_override: Option<String>,
         client_name: Option<String>,
     ) -> String {
-        let id = id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(SESSION_TTL_HOURS);
+        self.sessions.retain(|_, s| s.last_used_at >= cutoff);
+        if self.sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest_id) = self
+                .sessions
+                .iter()
+                .min_by_key(|entry| entry.value().last_used_at)
+                .map(|entry| entry.key().clone())
+            {
+                self.sessions.remove(&oldest_id);
+            }
+        }
+
+        let id = id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
         let active_binary = self.default_loaded_binary();
         let active_target_path = self.default_binary_canon.clone();
         self.sessions.insert(
@@ -319,12 +337,22 @@ impl McpServerState {
                     None
                 };
                 let capabilities = if self.upstream.is_some() {
-                    json!({
-                        "tools": { "listChanged": false },
-                        "prompts": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                        "completions": {}
-                    })
+                    let mut caps = up_status
+                        .as_ref()
+                        .and_then(|st| st.capabilities.clone())
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    caps.entry("tools".to_string())
+                        .or_insert_with(|| json!({ "listChanged": false }));
+                    caps.entry("prompts".to_string())
+                        .or_insert_with(|| json!({ "listChanged": false }));
+                    caps.entry("resources".to_string())
+                        .or_insert_with(|| json!({ "subscribe": false, "listChanged": false }));
+                    caps.entry("completions".to_string())
+                        .or_insert_with(|| json!({}));
+                    caps.entry("logging".to_string())
+                        .or_insert_with(|| json!({}));
+                    Value::Object(caps)
                 } else {
                     json!({
                         "tools": { "listChanged": false }
@@ -358,8 +386,16 @@ impl McpServerState {
                 });
                 Ok((sid, Some(JsonRpcResponse::ok(req.id, result))))
             }
-            "notifications/initialized" | "notifications/cancelled" => {
+            "notifications/initialized" => {
                 let sid = self.get_or_ensure_session(session_id)?;
+                Ok((sid, None))
+            }
+            "notifications/cancelled" => {
+                let sid = self.get_or_ensure_session(session_id)?;
+                if let Some(ref up) = self.upstream {
+                    up.notify_upstream("notifications/cancelled", req.params)
+                        .await;
+                }
                 Ok((sid, None))
             }
             "ping" => {
@@ -388,10 +424,24 @@ impl McpServerState {
                         .await
                     {
                         Ok(res) => Ok((sid, Some(JsonRpcResponse::ok(req.id, res)))),
-                        Err(e) => Ok((
-                            sid,
-                            Some(JsonRpcResponse::err(req.id, -32603, e.to_string(), None)),
-                        )),
+                        Err(ReaError::UpstreamRpc {
+                            code,
+                            message,
+                            data,
+                        }) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            self.metrics
+                                .upstream_errors_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            Ok((sid, Some(JsonRpcResponse::err(req.id, code, message, data))))
+                        }
+                        Err(e) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            Ok((
+                                sid,
+                                Some(JsonRpcResponse::err(req.id, -32603, e.to_string(), None)),
+                            ))
+                        }
                     }
                 } else {
                     Ok((
@@ -441,9 +491,22 @@ impl McpServerState {
                                 "isError": false
                             })
                         }
-                        Ok(tools::ToolOutcome::RawMcpEnvelope(raw_envelope)) => raw_envelope,
+                        Ok(tools::ToolOutcome::RawMcpEnvelope(raw_envelope)) => {
+                            if raw_envelope.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                self.metrics
+                                    .upstream_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            raw_envelope
+                        }
                         Err(err) => {
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            if matches!(err, ReaError::UpstreamRpc { .. }) {
+                                self.metrics
+                                    .upstream_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             let err_val = err.to_mcp_error_value();
                             let text = serde_json::to_string_pretty(&err_val)
                                 .unwrap_or_else(|_| err_val.to_string());

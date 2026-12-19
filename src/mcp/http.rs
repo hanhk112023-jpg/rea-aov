@@ -3,12 +3,13 @@ use crate::mcp::types::{JsonRpcRequest, JsonRpcResponse};
 use crate::mcp::McpServerState;
 use async_stream::stream;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -106,6 +107,7 @@ async fn mcp_post(
     let prefers_sse_only =
         accept.contains("text/event-stream") && !accept.contains("application/json");
 
+    let req_id_fallback = req.id.clone();
     let rpc_res = if req.jsonrpc == "2.0"
         && req.method == "tools/call"
         && req.id.is_some()
@@ -207,7 +209,7 @@ async fn mcp_post(
         }
         Err(err) => {
             let rpc_err = JsonRpcResponse::err(
-                None,
+                req_id_fallback,
                 -32603,
                 err.to_string(),
                 Some(err.to_mcp_error_value()),
@@ -262,10 +264,39 @@ async fn mcp_delete(State(state): State<Arc<McpServerState>>, headers: HeaderMap
     (StatusCode::OK, Json(json!({"closed": true}))).into_response()
 }
 
-async fn health_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_json::Value> {
+#[derive(Debug, Default, Deserialize)]
+struct HealthQuery {
+    #[serde(default)]
+    probe: Option<String>,
+}
+
+async fn health_handler(
+    State(state): State<Arc<McpServerState>>,
+    Query(query): Query<HealthQuery>,
+) -> Response {
+    let probe_upstream = matches!(
+        query.probe.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
     let ghidra = state.ghidra.status().await;
+    let mut http_status = StatusCode::OK;
+    let mut overall = "ok";
     let upstream = match state.upstream {
-        Some(ref up) => Some(up.status().await),
+        Some(ref up) => {
+            let mut st = up.status().await;
+            if probe_upstream {
+                match up.ping_upstream(Duration::from_secs(5)).await {
+                    Ok(()) => st.ping_ok = Some(true),
+                    Err(e) => {
+                        st.ping_ok = Some(false);
+                        st.last_error = Some(e.to_string());
+                        http_status = StatusCode::SERVICE_UNAVAILABLE;
+                        overall = "degraded";
+                    }
+                }
+            }
+            Some(st)
+        }
         None => None,
     };
     let default_bin = state.default_loaded_binary().map(|b| {
@@ -275,30 +306,37 @@ async fn health_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_
             "procedures": b.procedures.len()
         })
     });
-    Json(json!({
-        "status": "ok",
-        "service": "rea-mcp",
-        "version": env!("CARGO_PKG_VERSION"),
-        "uptime_sec": chrono::Utc::now().signed_duration_since(state.metrics.started_at).num_seconds(),
-        "active_sessions": state.sessions.len(),
-        "default_binary": default_bin,
-        "ghidra": ghidra,
-        "upstream": upstream,
-        "limits": {
-            "max_body_bytes": state.config.max_body_bytes,
-            "max_upload_bytes": state.config.max_upload_bytes
-        },
-        "cache": state.cache.stats()
-    }))
+    (
+        http_status,
+        Json(json!({
+            "status": overall,
+            "service": "rea-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_sec": chrono::Utc::now().signed_duration_since(state.metrics.started_at).num_seconds(),
+            "active_sessions": state.sessions.len(),
+            "default_binary": default_bin,
+            "ghidra": ghidra,
+            "upstream": upstream,
+            "limits": {
+                "max_body_bytes": state.config.max_body_bytes,
+                "max_upload_bytes": state.config.max_upload_bytes
+            },
+            "cache": state.cache.stats()
+        })),
+    )
+        .into_response()
 }
 
 async fn metrics_handler(State(state): State<Arc<McpServerState>>) -> Json<serde_json::Value> {
+    let upstream_restarts = state.upstream.as_ref().map(|u| u.restarts()).unwrap_or(0);
     Json(json!({
         "started_at": state.metrics.started_at,
         "uptime_sec": chrono::Utc::now().signed_duration_since(state.metrics.started_at).num_seconds(),
         "requests_total": state.metrics.requests_total.load(Ordering::Relaxed),
         "tool_calls_total": state.metrics.tool_calls_total.load(Ordering::Relaxed),
         "errors_total": state.metrics.errors_total.load(Ordering::Relaxed),
+        "upstream_errors_total": state.metrics.upstream_errors_total.load(Ordering::Relaxed),
+        "upstream_restarts_total": upstream_restarts,
         "active_sessions": state.sessions.len(),
         "cache": state.cache.stats()
     }))

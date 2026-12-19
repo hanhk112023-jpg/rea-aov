@@ -1360,3 +1360,400 @@ async fn test_large_body_limit_chunked_upload_and_open_binary_url() {
     assert_eq!(dl["size"], 3 * 1024 * 1024);
     assert_eq!(dl["sha256"], expected_url_sha);
 }
+
+#[tokio::test]
+async fn test_upstream_reliability_sse_progress_errors_close_and_timeout() {
+    use axum::extract::State as AxumState;
+    use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    struct ReliabilityMock {
+        active_sid: Mutex<Option<String>>,
+        init_count: AtomicUsize,
+        opens: Mutex<Vec<Value>>,
+        slow_calls: AtomicUsize,
+        evict_next_echo: AtomicBool,
+        fail_ping: AtomicBool,
+    }
+
+    async fn mock_mcp(
+        AxumState(st): AxumState<Arc<ReliabilityMock>>,
+        headers: HeaderMap,
+        Json(req): Json<Value>,
+    ) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+        if method == "initialize" {
+            let n = st.init_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let sid = format!("rel-up-{n}");
+            *st.active_sid.lock().await = Some(sid.clone());
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {}, "prompts": {}, "completions": {} },
+                        "serverInfo": { "name": "rea", "version": "7.2.0" }
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());
+            return resp;
+        }
+        if method == "notifications/initialized" || method == "notifications/cancelled" {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let req_sid = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if req_sid != *st.active_sid.lock().await {
+            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+        }
+
+        match method {
+            "ping" => {
+                if st.fail_ping.load(Ordering::SeqCst) {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "upstream overloaded" })),
+                    )
+                        .into_response()
+                } else {
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response()
+                }
+            }
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "open_binary", "description": "open", "inputSchema": { "type": "object" } },
+                        { "name": "close_binary", "description": "close", "inputSchema": { "type": "object" } },
+                        { "name": "progress_tool", "description": "sse progress", "inputSchema": { "type": "object" } },
+                        { "name": "error_tool", "description": "returns isError", "inputSchema": { "type": "object" } },
+                        { "name": "slow_tool", "description": "sleeps", "inputSchema": { "type": "object" } },
+                        { "name": "echo_tool", "description": "echo", "inputSchema": { "type": "object" } }
+                    ]
+                }
+            }))
+            .into_response(),
+            "prompts/get" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": "Unknown prompt; closest tools: investigate_feature",
+                    "data": { "suggestions": ["investigate_feature"] }
+                }
+            }))
+            .into_response(),
+            "tools/call" => {
+                let tname = req["params"]["name"].as_str().unwrap_or("");
+                let args = req["params"]["arguments"].clone();
+                match tname {
+                    "progress_tool" => {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": { "progressToken": "t1", "progress": 1, "total": 2 }
+                        });
+                        let final_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "real result after progress" }],
+                                "structuredContent": { "done": true, "phase": "final" },
+                                "isError": false
+                            }
+                        });
+                        let sse_body = format!("event: message\ndata: {notif}\n\nevent: message\ndata: {final_resp}\n\n");
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            sse_body,
+                        )
+                            .into_response()
+                    }
+                    "error_tool" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "bad input" }],
+                            "structuredContent": { "error": { "code": "invalid_request" } },
+                            "isError": true
+                        }
+                    }))
+                    .into_response(),
+                    "nonexistent_tool_xyz" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Tool not found; closest tools: echo_tool",
+                            "data": { "suggestions": ["echo_tool"] }
+                        }
+                    }))
+                    .into_response(),
+                    "slow_tool" => {
+                        st.slow_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [], "isError": false }
+                        }))
+                        .into_response()
+                    }
+                    "open_binary" => {
+                        st.opens.lock().await.push(args.clone());
+                        if args["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with("bad.bin"))
+                        {
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "missing file" }],
+                                    "isError": true
+                                }
+                            }))
+                            .into_response()
+                        } else {
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "opened" }],
+                                    "structuredContent": { "opened": true, "path": args["path"] },
+                                    "isError": false
+                                }
+                            }))
+                            .into_response()
+                        }
+                    }
+                    "close_binary" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "closed" }],
+                            "structuredContent": { "closed": true },
+                            "isError": false
+                        }
+                    }))
+                    .into_response(),
+                    "echo_tool" => {
+                        if st.evict_next_echo.swap(false, Ordering::SeqCst) {
+                            *st.active_sid.lock().await = Some("evicted".to_string());
+                            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+                        }
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "ok" }],
+                                "structuredContent": { "echo": true },
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+                }
+            }
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+        }
+    }
+
+    let mock_state = Arc::new(ReliabilityMock {
+        active_sid: Mutex::new(None),
+        init_count: AtomicUsize::new(0),
+        opens: Mutex::new(Vec::new()),
+        slow_calls: AtomicUsize::new(0),
+        evict_next_echo: AtomicBool::new(false),
+        fail_ping: AtomicBool::new(false),
+    });
+    let app = Router::new()
+        .route("/mcp", post(mock_mcp))
+        .with_state(Arc::clone(&mock_state));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp, None, None);
+    cfg.allowed_root = tmp.path().to_path_buf();
+    cfg.upstream_primary = true;
+    cfg.upstream_mcp_url = Some(format!("http://{up_addr}/mcp"));
+    let (base, gw_state) = spawn_http_server(cfg).await;
+    let mut client = McpHttpClient::new(format!("{base}/mcp"), None, 30).unwrap();
+    client.initialize("reliability-test").await.unwrap();
+
+    // 1. Multi-event SSE response with notifications/progress before result
+    let prog = extract_tool_content(&client.call_tool("progress_tool", json!({})).await.unwrap());
+    assert_eq!(prog["done"], true);
+    assert_eq!(prog["phase"], "final");
+
+    // 2. Upstream JSON-RPC error preserved on prompts/get & tools/call, and metrics count isError
+    let (_, prompt_err) = client
+        .rpc(
+            "prompts/get",
+            Some(json!({ "name": "nonexistent_prompt" })),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt_err["error"]["code"], -32602);
+    assert!(prompt_err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("closest tools"));
+    assert_eq!(
+        prompt_err["error"]["data"]["suggestions"][0],
+        "investigate_feature"
+    );
+
+    let tool_rpc_err = client
+        .call_tool("nonexistent_tool_xyz", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(tool_rpc_err["result"]["isError"], true);
+    assert_eq!(
+        tool_rpc_err["result"]["structuredContent"]["error"]["code"],
+        "invalid_input"
+    );
+    assert_eq!(
+        tool_rpc_err["result"]["structuredContent"]["error"]["rpc_code"],
+        -32602
+    );
+    assert_eq!(
+        tool_rpc_err["result"]["structuredContent"]["error"]["data"]["suggestions"][0],
+        "echo_tool"
+    );
+
+    let is_err_res = client.call_tool("error_tool", json!({})).await.unwrap();
+    assert_eq!(is_err_res["result"]["isError"], true);
+
+    let metrics: Value = reqwest::Client::new()
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metrics["errors_total"], 3);
+    assert_eq!(metrics["upstream_errors_total"], 3);
+
+    // 3. Failed open_binary is NOT replayed; valid open_binary preserves provider_id; close_binary clears it
+    let bad_path = tmp.path().join("bad.bin");
+    let good_path = tmp.path().join("good.bin");
+    std::fs::write(&bad_path, b"bad").unwrap();
+    std::fs::write(&good_path, b"good").unwrap();
+    let bad_canon = bad_path.canonicalize().unwrap();
+    let good_canon = good_path.canonicalize().unwrap();
+
+    let bad_open = client
+        .call_tool(
+            "open_binary",
+            json!({ "path": bad_canon.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_open["result"]["isError"], true);
+    mock_state.evict_next_echo.store(true, Ordering::SeqCst);
+    let _ = client.call_tool("echo_tool", json!({})).await.unwrap();
+    assert_eq!(
+        mock_state.opens.lock().await.len(),
+        1,
+        "failed open_binary must not be replayed on eviction"
+    );
+
+    let good_open = client
+        .call_tool(
+            "open_binary",
+            json!({ "path": good_canon.to_string_lossy(), "provider_id": "ghidra" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_open["result"]["isError"], false);
+    mock_state.evict_next_echo.store(true, Ordering::SeqCst);
+    let _ = client.call_tool("echo_tool", json!({})).await.unwrap();
+    {
+        let opens = mock_state.opens.lock().await;
+        assert_eq!(opens.len(), 3, "expected bad, good, and replayed good open");
+        assert_eq!(opens[2]["path"], good_canon.to_string_lossy().as_ref());
+        assert_eq!(opens[2]["provider_id"], "ghidra");
+    }
+
+    let closed = client.call_tool("close_binary", json!({})).await.unwrap();
+    assert_eq!(closed["result"]["isError"], false);
+    mock_state.evict_next_echo.store(true, Ordering::SeqCst);
+    let _ = client.call_tool("echo_tool", json!({})).await.unwrap();
+    assert_eq!(
+        mock_state.opens.lock().await.len(),
+        3,
+        "close_binary must clear reopen target so eviction does not ghost-reopen"
+    );
+
+    // 4. GET /health?probe=1 checks live upstream ping
+    let http = reqwest::Client::new();
+    let h_ok = http
+        .get(format!("{base}/health?probe=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_ok.status(), reqwest::StatusCode::OK);
+    let h_ok_json: Value = h_ok.json().await.unwrap();
+    assert_eq!(h_ok_json["status"], "ok");
+    assert_eq!(h_ok_json["upstream"]["ping_ok"], true);
+
+    mock_state.fail_ping.store(true, Ordering::SeqCst);
+    let h_bad = http
+        .get(format!("{base}/health?probe=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_bad.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let h_bad_json: Value = h_bad.json().await.unwrap();
+    assert_eq!(h_bad_json["status"], "degraded");
+    assert_eq!(h_bad_json["upstream"]["ping_ok"], false);
+
+    // 5. Timeout does NOT evict session or replay slow upstream call
+    let inits_before = mock_state.init_count.load(Ordering::SeqCst);
+    let up = gw_state.upstream.as_ref().expect("upstream bridge");
+    let timeout_res = up
+        .forward_rpc(
+            "tools/call",
+            Some(json!({ "name": "slow_tool", "arguments": {} })),
+            std::time::Duration::from_millis(150),
+        )
+        .await;
+    assert!(
+        matches!(timeout_res, Err(rea_mcp::error::ReaError::Timeout(_))),
+        "expected Timeout error, got: {timeout_res:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        mock_state.init_count.load(Ordering::SeqCst),
+        inits_before,
+        "timeout must not evict/re-initialize upstream session"
+    );
+    assert_eq!(
+        mock_state.slow_calls.load(Ordering::SeqCst),
+        1,
+        "timeout must not replay expensive upstream tool call"
+    );
+}

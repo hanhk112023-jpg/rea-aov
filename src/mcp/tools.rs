@@ -393,65 +393,74 @@ async fn store_and_open_target(
     if bytes.is_empty() {
         return Err(ReaError::InvalidInput("uploaded file is empty".to_string()));
     }
-    std::fs::create_dir_all(&state.upload_dir_canon)?;
+    let upload_dir = state.upload_dir_canon.clone();
     let safe_name = sanitize_filename(filename);
     let track_key = match upload_id {
         Some(id) => format!("id:{id}:{safe_name}"),
         None => format!("sess:{session_id}:{safe_name}"),
     };
-
-    let (dest, sha, total_size) = if append {
-        let prev_path = state
-            .upload_tracks
-            .get(&track_key)
-            .map(|p| p.value().clone())
-            .ok_or_else(|| {
-                ReaError::InvalidInput(format!(
-                    "cannot append: no active upload found for '{}' (send initial chunk with append=false first)",
-                    upload_id.unwrap_or(&safe_name)
-                ))
-            })?;
-        let prev_len = std::fs::metadata(&prev_path)?.len() as usize;
-        let combined_len = prev_len.saturating_add(bytes.len());
-        if combined_len > max_upload {
-            return Err(ReaError::InvalidInput(format!(
-                "total uploaded size {combined_len} exceeds limit {max_upload} bytes"
-            )));
-        }
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new().append(true).open(&prev_path)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-        }
-        let (sha, total_size) = compute_file_sha256(&prev_path)?;
-        let final_dest: PathBuf =
+    let chunk_len = bytes.len();
+    let prev_path_opt = if append {
+        Some(
             state
-                .upload_dir_canon
-                .join(format!("{}_{}", &sha[..12], safe_name));
-        if prev_path != final_dest {
-            std::fs::rename(&prev_path, &final_dest)?;
-        }
-        state.upload_tracks.insert(track_key, final_dest.clone());
-        (final_dest, sha, total_size)
+                .upload_tracks
+                .get(&track_key)
+                .map(|p| p.value().clone())
+                .ok_or_else(|| {
+                    ReaError::InvalidInput(format!(
+                        "cannot append: no active upload found for '{}' (send initial chunk with append=false first)",
+                        upload_id.unwrap_or(&safe_name)
+                    ))
+                })?,
+        )
     } else {
-        if bytes.len() > max_upload {
-            return Err(ReaError::InvalidInput(format!(
-                "file size {} exceeds limit {} bytes",
-                bytes.len(),
-                max_upload
-            )));
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let sha = hex::encode(hasher.finalize());
-        let dest: PathBuf = state
-            .upload_dir_canon
-            .join(format!("{}_{}", &sha[..12], safe_name));
-        std::fs::write(&dest, bytes)?;
-        state.upload_tracks.insert(track_key, dest.clone());
-        (dest, sha, bytes.len() as u64)
+        None
     };
+
+    let bytes_owned = bytes.to_vec();
+    let safe_name_clone = safe_name.clone();
+    let (dest, sha, total_size) =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, String, u64), ReaError> {
+            std::fs::create_dir_all(&upload_dir)?;
+            if let Some(prev_path) = prev_path_opt {
+                let prev_len = std::fs::metadata(&prev_path)?.len() as usize;
+                let combined_len = prev_len.saturating_add(bytes_owned.len());
+                if combined_len > max_upload {
+                    return Err(ReaError::InvalidInput(format!(
+                        "total uploaded size {combined_len} exceeds limit {max_upload} bytes"
+                    )));
+                }
+                {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&prev_path)?;
+                    file.write_all(&bytes_owned)?;
+                    file.flush()?;
+                }
+                let (sha, total_size) = compute_file_sha256(&prev_path)?;
+                let final_dest = upload_dir.join(format!("{}_{}", &sha[..12], safe_name_clone));
+                if prev_path != final_dest {
+                    std::fs::rename(&prev_path, &final_dest)?;
+                }
+                Ok((final_dest, sha, total_size))
+            } else {
+                if bytes_owned.len() > max_upload {
+                    return Err(ReaError::InvalidInput(format!(
+                        "file size {} exceeds limit {} bytes",
+                        bytes_owned.len(),
+                        max_upload
+                    )));
+                }
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes_owned);
+                let sha = hex::encode(hasher.finalize());
+                let dest = upload_dir.join(format!("{}_{}", &sha[..12], safe_name_clone));
+                std::fs::write(&dest, &bytes_owned)?;
+                Ok((dest, sha, bytes_owned.len() as u64))
+            }
+        })
+        .await
+        .map_err(|e| ReaError::Internal(format!("upload task join error: {e}")))??;
+    state.upload_tracks.insert(track_key, dest.clone());
 
     if !open_now {
         return Ok(json!({
@@ -460,7 +469,7 @@ async fn store_and_open_target(
             "upload_id": upload_id,
             "path": dest.display().to_string(),
             "sha256": sha,
-            "chunk_bytes": bytes.len(),
+            "chunk_bytes": chunk_len,
             "size": total_size
         }));
     }
@@ -507,10 +516,13 @@ async fn open_target_path_with_provider(
                 Duration::from_secs(600),
             )
             .await?;
-        up.set_opened_path(path).await;
-        if let Some(mut sess) = state.sessions.get_mut(session_id) {
-            sess.active_binary = None;
-            sess.active_target_path = Some(path.to_path_buf());
+        let is_err = res.get("isError").and_then(|v| v.as_bool()) == Some(true);
+        if !is_err {
+            up.set_opened_target(path, provider_id).await;
+            if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                sess.active_binary = None;
+                sess.active_target_path = Some(path.to_path_buf());
+            }
         }
         return Ok(res);
     }
@@ -527,9 +539,13 @@ async fn open_target_path_with_provider(
                     Duration::from_secs(60),
                 )
                 .await?;
-            if let Some(mut sess) = state.sessions.get_mut(session_id) {
-                sess.active_binary = None;
-                sess.active_target_path = Some(path.to_path_buf());
+            let is_err = res.get("isError").and_then(|v| v.as_bool()) == Some(true);
+            if !is_err {
+                up.set_opened_target(path, None).await;
+                if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                    sess.active_binary = None;
+                    sess.active_target_path = Some(path.to_path_buf());
+                }
             }
             return Ok(json!({
                 "path": path.display().to_string(),
@@ -573,9 +589,13 @@ async fn open_target_path_with_provider(
                         Duration::from_secs(60),
                     )
                     .await?;
-                if let Some(mut sess) = state.sessions.get_mut(session_id) {
-                    sess.active_binary = None;
-                    sess.active_target_path = Some(path.to_path_buf());
+                let is_err = res.get("isError").and_then(|v| v.as_bool()) == Some(true);
+                if !is_err {
+                    up.set_opened_target(path, None).await;
+                    if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                        sess.active_binary = None;
+                        sess.active_target_path = Some(path.to_path_buf());
+                    }
                 }
                 Ok(json!({
                     "path": path.display().to_string(),
@@ -630,15 +650,16 @@ pub async fn dispatch_tool_or_upstream(
                 let up = state.upstream.as_ref().ok_or_else(|| {
                     ReaError::InvalidInput("upstream morluto/rea server not configured".to_string())
                 })?;
+                let mut pending_open: Option<(PathBuf, Option<String>)> = None;
                 if tool_name == "open_binary" {
                     if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
                         match state.resolve_allowed_path(raw_path) {
                             Ok(canon) => {
-                                up.set_opened_path(&canon).await;
-                                if let Some(mut sess) = state.sessions.get_mut(session_id) {
-                                    sess.active_binary = None;
-                                    sess.active_target_path = Some(canon);
-                                }
+                                let pid = args
+                                    .get("provider_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string);
+                                pending_open = Some((canon, pid));
                             }
                             Err(ReaError::SecurityViolation(msg)) => {
                                 return Err(ReaError::SecurityViolation(msg));
@@ -655,6 +676,22 @@ pub async fn dispatch_tool_or_upstream(
                         Duration::from_secs(600),
                     )
                     .await?;
+                let is_err = res.get("isError").and_then(|v| v.as_bool()) == Some(true);
+                if !is_err {
+                    if let Some((canon, pid)) = pending_open {
+                        up.set_opened_target(&canon, pid.as_deref()).await;
+                        if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                            sess.active_binary = None;
+                            sess.active_target_path = Some(canon);
+                        }
+                    } else if tool_name == "close_binary" {
+                        up.clear_opened_target().await;
+                        if let Some(mut sess) = state.sessions.get_mut(session_id) {
+                            sess.active_binary = None;
+                            sess.active_target_path = None;
+                        }
+                    }
+                }
                 return Ok(ToolOutcome::RawMcpEnvelope(res));
             }
         }
@@ -810,7 +847,7 @@ async fn dispatch_tool_inner(
                 }
             }
 
-            std::fs::create_dir_all(&state.upload_dir_canon)?;
+            tokio::fs::create_dir_all(&state.upload_dir_canon).await?;
             let safe_name = sanitize_filename(filename);
             let tmp_path: PathBuf =
                 state
@@ -819,8 +856,8 @@ async fn dispatch_tool_inner(
             let mut hasher = Sha256::new();
             let mut total_size: usize = 0;
             {
-                use std::io::Write;
-                let mut tmp_file = std::fs::File::create(&tmp_path)?;
+                use tokio::io::AsyncWriteExt;
+                let mut tmp_file = tokio::fs::File::create(&tmp_path).await?;
                 while let Some(chunk) = resp.chunk().await.map_err(|e| {
                     let _ = std::fs::remove_file(&tmp_path);
                     ReaError::Internal(format!("download body failed: {e}"))
@@ -828,22 +865,22 @@ async fn dispatch_tool_inner(
                     total_size = total_size.saturating_add(chunk.len());
                     if total_size > max_upload {
                         drop(tmp_file);
-                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
                         return Err(ReaError::InvalidInput(format!(
                             "remote file size {total_size} exceeds max {max_upload} bytes"
                         )));
                     }
                     hasher.update(&chunk);
-                    if let Err(e) = tmp_file.write_all(&chunk) {
+                    if let Err(e) = tmp_file.write_all(&chunk).await {
                         drop(tmp_file);
-                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
                         return Err(e.into());
                     }
                 }
-                tmp_file.flush()?;
+                tmp_file.flush().await?;
             }
             if total_size == 0 {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(ReaError::InvalidInput(
                     "downloaded file is empty".to_string(),
                 ));
@@ -853,7 +890,7 @@ async fn dispatch_tool_inner(
                 state
                     .upload_dir_canon
                     .join(format!("{}_{}", &sha[..12], safe_name));
-            std::fs::rename(&tmp_path, &dest)?;
+            tokio::fs::rename(&tmp_path, &dest).await?;
             state
                 .upload_tracks
                 .insert(format!("url:{session_id}:{safe_name}"), dest.clone());

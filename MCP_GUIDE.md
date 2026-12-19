@@ -22,8 +22,8 @@ curl -sf https://raw.githubusercontent.com/hanhk112023-jpg/rea-aov/mcp-live/mcp-
 | `POST /mcp` | Endpoint JSON-RPC 2.0 Streamable HTTP chính | Proxy 1:1 tới `morluto/rea` (`serverInfo.name = "rea"`), hỗ trợ `initialize`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`, `resources/templates/list`, `completion/complete`, `logging/setLevel`. Tự bật **Adaptive SSE Keepalive**: lệnh nhanh `< 20s` trả JSON bình thường; lệnh nặng `> 20s` (VD Ghidra/JADX cold open) tự chuyển sang SSE phát `: keepalive` mỗi 15s nếu client gửi `Accept: ... text/event-stream` để không bao giờ bị lỗi Cloudflare 524. |
 | `GET /mcp` | Probe trạng thái hoặc giữ SSE stream | Không gửi `Accept: text/event-stream` sẽ trả JSON probe; có header SSE sẽ mở luồng keepalive. |
 | `DELETE /mcp` | Đóng phiên client | Truyền header `Mcp-Session-Id`. |
-| `GET /health` | Trạng thái gateway + upstream `morluto/rea` | Hiển thị `upstream.server_name`, `upstream.server_version`, `upstream.process_running`, `upstream.cached_tools_count`, `active_sessions`. |
-| `GET /metrics` | Thống kê số request / lỗi / session | JSON metrics. |
+| `GET /health` (`?probe=1`) | Trạng thái gateway + upstream `morluto/rea` | Hiển thị `upstream.server_name`, `upstream.server_version`, `upstream.process_running`, `upstream.cached_tools_count`, `active_sessions`. Thêm `?probe=1` để gửi JSON-RPC `ping` thực tới upstream (trả HTTP `503` + `status: "degraded"` nếu `rea` bị treo). |
+| `GET /metrics` | Thống kê số request / lỗi / session | Gồm `requests_total`, `tool_calls_total`, `errors_total`, `upstream_errors_total`, `upstream_restarts_total`, `active_sessions` và `cache`. |
 
 ### 1.3. Kết nối nhanh với AI Client + Skill đồng hành
 
@@ -74,22 +74,24 @@ curl -sf -H "Content-Type: application/json" -H "Accept: application/json, text/
 
 ## 2. Bộ Providers & Công cụ chính thức đang chạy
 
-Không bị che (shadow) bất kỳ tool lõi nào — toàn bộ schema, mô tả, Evidence URI (`rea://evidence/{evidence_id}`) và logic phân tích đều đến trực tiếp từ **`morluto/rea` (`rea-agents`)**:
+Không bị che (shadow) bất kỳ tool lõi nào — toàn bộ schema, mô tả, Evidence URI (`rea://evidence/{evidence_id}`) và logic phân tích đều đến trực tiếp từ **`morluto/rea` (`rea-agents@7.2.0` — 288 tool gốc + 3 cloud helper = 291 tool)**:
 
 ### 2.1. RE Providers đã cài đặt sẵn trên Ubuntu 24.04 Runner
 
 | Nhóm mục tiêu | Tool / Provider | Ghi chú vận hành |
 |---|---|---|
 | **Native Deep Decompiler** | **JDK 25 + Ghidra 12.2** (`REA_GHIDRA_CHECKPOINT_DIR`) | Là decompiler mặc định duy nhất nên `provider_id: "auto"` chọn thẳng Ghidra 12.2 (không xung đột `ambiguous`), tự động lưu `.gzf` checkpoint. |
-| **Native Fast / Multi-arch** | **Rizin 0.9.1**, **`binutils-multiarch` (`objdump`/`readelf`/`strings`)**, **GDB**, **YARA 4.x**, **pwntools** | Disasm, headers, symbol/string, khớp YARA signature, tiện ích ELF/PE/Mach-O đa kiến trúc. |
+| **Native Fast / Multi-arch** | **Rizin 0.9.1**, **`binutils-multiarch` (`objdump`/`readelf`/`strings`)**, **GDB**, **YARA 4.x**, **pwntools** | Disasm, headers, symbol/string, khớp YARA signature (`rule_paths`), ELF hardening/dependencies (`pwntools`). |
+| **Firmware & Archives** | **Binwalk `3.1.0`**, **Unblob `26.6.4`**, **`sasquatch`**, **`squashfs-tools`**, **`e2fsprogs`**, **`p7zip-full`**, **`unar`**, **`lz4`**, **`lzop`**, **`lziprecover`**, **`android-sdk-libsparse-utils`** | Quét chữ ký/entropy/vùng firmware (`inspect_firmware_regions`) và giải nén đệ quy an toàn vào thư mục mới (`extract_firmware`). |
 | **Android / APK / DEX** | **JADX `0.8.0` headless MCP JAR**, **Apktool**, **ADB** | Decompile DEX/APK thành Java (`jadx`), giải mã manifest/resources/smali (`apktool`), dựng `project_android_application_graph`. |
-| **WebAssembly** | **WABT `1.0.42`** (`wasm-validate`, `wasm-objdump`, `wasm2wat`) | Kiểm tra, bóc section và disassemble `.wasm`. |
-| **JavaScript / Web / Electron** | **Wakaru `1.14.0`** + phân tích tĩnh AST / Electron Fuses | Debundle/decompile webpack/minified JS (`wakaru`), `inspect_electron_fuses`, `trace_javascript_semantics`. |
-| **Network, Packet & Signals** | **tshark**, **capinfos**, **mitmproxy `12.3.1` (`mitmdump`)**, **sigrok-cli** | Đọc `.pcap`/`.pcapng`, flow mitmproxy, bản ghi logic analyzer / signal (`sigrok`). |
+| **WebAssembly** | **WABT `1.0.42`** (`wasm-validate`, `wasm-objdump`, `wasm2wat`) | Kiểm tra, bóc section và disassemble `.wasm` (`inspect_wasm_artifact`). |
+| **JavaScript / Web / Electron** | **Wakaru `1.14.0`** + phân tích tĩnh AST / Electron Fuses | Debundle/decompile webpack/minified JS (`recover_javascript_sources`), `inspect_electron_fuses`, `trace_javascript_semantics`. |
+| **Network, Packet & Signals** | **tshark**, **capinfos**, **mitmproxy `12.3.1` (`mitmdump`)**, **sigrok-cli** | Đọc `.pcap`/`.pcapng`, HAR 1.2, flow mitmproxy, bản ghi logic analyzer / signal (`sigrok`). |
 | **SQLite / IL2CPP / EVM** | **Node `24.x` (`DatabaseSync` `limits`)**, phân tích .NET / Unity IL2CPP & EVM | `inspect_sqlite_database`, `inspect_il2cpp_metadata`, `inspect_managed_artifact`, `inspect_evm_interface`. |
 
 > **Giới hạn OS / phần cứng (hành vi chuẩn của `morluto/rea`):**
 > * Khoảng 10 tool chuyên macOS/Xcode (`inspect_macho`, `inspect_plist`, `inspect_signature`, `demangle_swift`, `list_architectures`, `inspect_asset_catalog`…) hoặc Windows-only (`sample_windows_process`) / GUI desktop trên Linux runner trả về `unsupported_host`; hãy dùng Ghidra 12.2 / Rizin / `objdump` (multiarch) thay thế khi phân tích Mach-O/iOS trên server Linux này.
+> * Các tool thương mại/external (`JEB` qua `REA_JEB_MCP_URL`, `IDA`, `Hopper`, `Kuna`) không được cài sẵn trên Linux runner; `Hopper`/`Kuna` cố ý không cài chung với Ghidra để tránh xung đột `ambiguous` ở chế độ `provider_id: "auto"`.
 > * Các tool dynamic cần thiết bị gắn trực tiếp (`adb`, `frida`) chỉ hoạt động khi có target/emulator tương ứng.
 
 ### 2.2. Cloud Helper Tools (chỉ 3 tool cổng từ xa)
@@ -104,9 +106,9 @@ Không bị che (shadow) bất kỳ tool lõi nào — toàn bộ schema, mô t�
 
 ### 2.3. Các tool chủ lực của `morluto/rea` hay dùng
 
-* **Mở & Khám phá:** `open_binary`, `binary_session`, `guided_workflows`, `search_guidance`, `read_guidance_section`
-* **Native & Ghidra 12.2 / Rizin:** `list_procedures`, `procedure_pseudo_code`, `procedure_disassembly`, `analyze_function`, `batch_decompile`, `annotate_native_function`, `define_native_data_types`, `xrefs_to`, `search_strings`, `resolve_native_call_targets`, `trace_native_values`, `build_call_path`, `inspect_address_context`, `get_objc_classes`, `get_objc_protocols`, `analyze_swift_types`, `execute_rizin_command`, `inspect_with_objdump` (`operation: "architectures"` / `"disassemble"` / `"symbols"`...), `read_bytes`, `inspect_yara_matches`
-* **Android / JS / SQLite / WASM / Data:** `inspect_android_package` / JADX / Apktool tools, `project_android_application_graph`, `analyze_javascript_application`, `analyze_web_bundle`, `inspect_electron_fuses`, `inspect_sqlite_database`, `inspect_il2cpp_metadata`, `inspect_evm_interface`
+* **Mở & Khám phá:** `open_binary`, `close_binary`, `binary_session`, `guided_workflows`, `search_guidance`, `read_guidance_section`
+* **Native & Ghidra 12.2 / Rizin:** `list_procedures`, `procedure_pseudo_code`, `procedure_disassembly`, `analyze_function`, `batch_decompile`, `annotate_native_function`, `define_native_data_types`, `xrefs_to`, `search_strings`, `resolve_native_call_targets`, `trace_native_values`, `build_call_path`, `inspect_address_context`, `get_objc_classes`, `get_objc_protocols`, `analyze_swift_types`, `execute_rizin_command`, `inspect_with_objdump` (`operation: "architectures"` / `"disassemble"` / `"symbols"`...), `read_bytes`, `inspect_yara_matches`, `inspect_binary_hardening`, `inspect_elf_dependencies`
+* **Firmware / Android / JS / SQLite / WASM / Data:** `inspect_firmware_regions`, `extract_firmware`, `inspect_android_package` / JADX / Apktool tools, `project_android_application_graph`, `analyze_javascript_application`, `recover_javascript_sources`, `analyze_web_bundle`, `inspect_electron_fuses`, `inspect_wasm_artifact`, `inspect_sqlite_database`, `inspect_il2cpp_metadata`, `inspect_evm_interface`
 * **So sánh & Evidence:** `compare_artifacts`, `compare_functions`, `compare_application_versions`, `verify_reconstruction`, `list_unknowns`, `record_unknown`, `update_unknown`, `get_evidence_bundle`, `export_evidence_bundle`, `inspect_analysis_view`
 
 ---

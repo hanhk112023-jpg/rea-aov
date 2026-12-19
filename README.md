@@ -12,12 +12,15 @@ Dự án chạy **bản gốc [`morluto/rea`](https://github.com/morluto/rea) (`
    - Chạy `rea mcp --http` (một phiên duy nhất từ `morluto/rea`) đằng sau gateway Rust `rea-mcp serve --upstream-primary`.
    - Giữ nguyên toàn bộ **tool schemas, `serverInfo`, `instructions`, 6 MCP Prompts, `completion/complete`, resource `rea://evidence/{evidence_id}` và Evidence records** của `morluto/rea`.
     - Bổ sung 3 cloud helper cho môi trường GitHub Actions từ xa: `upload_binary` (hỗ trợ ghép chunk `append: true` tới **1 GiB**), `open_binary_url` (stream tải trực tiếp từ URL tới **1 GiB** kèm `headers`), `update_rea`.
-2. **Đa phiên ổn định, 1 GiB Body Limit & Không timeout Cloudflare 524**:
-   - Gateway giữ phiên bền vững với upstream `rea`, tự động khôi phục khi gặp `404` / `"Session not found"` và tự động mở lại file gần nhất.
+2. **Đa phiên ổn định, 1 GiB Body Limit, Chẩn đoán thật & Không timeout Cloudflare 524**:
+   - Gateway giữ phiên bền vững với upstream `rea` (dùng mutex chống reconnect race, drain `stderr` liên tục chống deadlock pipe 64 KiB, bắt đúng JSON-RPC `id` khi SSE phát `notifications/progress`, giữ nguyên `code`/`message`/`data` lỗi từ `rea`, forward `notifications/cancelled`, TTL/cap 500 session).
+   - Chỉ tự động khôi phục & mở lại file (kèm `provider_id`) khi gặp `404` / `"Session not found"` / lỗi kết nối / process chết; **không** tự ý evict hay replay các lệnh timeout tốn thời gian (Ghidra/JADX) và tự xóa target sau `close_binary`.
+   - `GET /health?probe=1` gửi JSON-RPC `ping` thực tới `morluto/rea` để watchdog tự restart nếu upstream bị treo; `/metrics` theo dõi riêng `upstream_errors_total` và `upstream_restarts_total`.
    - Mở rộng `DefaultBodyLimit` trên `/mcp` và giới hạn upload từ 2 MiB mặc định của Axum lên **1 GiB** (`1024 MiB`, cấu hình qua `--max-body-mb` / `REA_MAX_BODY_MB` và `--max-upload-mb` / `REA_MAX_UPLOAD_MB`). Với file >70 MB đi qua Cloudflare Tunnel (giới hạn 100 MB/request), dùng `open_binary_url` hoặc gửi nhiều chunk `upload_binary` với `append: true`.
    - Hỗ trợ **Adaptive SSE Keepalive**: mọi `tools/call` nhanh `< 20s` trả JSON gọn nhẹ; tác vụ nặng `> 20s` (VD: phân tích Ghidra 12.2 / JADX / Apktool) tự nâng cấp sang SSE phát `: keepalive` mỗi 15s khi client chấp nhận `text/event-stream`.
-3. **Đầy đủ bộ công cụ & Providers chính thức theo `morluto/rea` README**:
+3. **Đầy đủ bộ công cụ & Providers chính thức theo `morluto/rea` README (`rea-agents@7.2.0` — 288 tool gốc + 3 cloud helper)**:
    - **Native & Decompilation:** JDK 25 + Ghidra 12.2 (lưu `.gzf` checkpoints qua `REA_GHIDRA_CHECKPOINT_DIR`, không cài Kuna/Hopper nên `auto` không bị `ambiguous`), Rizin `0.9.1`, `binutils-multiarch` (`objdump`/`readelf`/`strings`), `gdb`, `yara`, `pwntools`.
+   - **Firmware & Archives:** Binwalk `3.1.0` (`inspect_firmware_regions`), Unblob `26.6.4` (`extract_firmware`), `sasquatch`, `squashfs-tools`, `e2fsprogs`, `p7zip-full`, `unar`, `lz4`, `lzop`, `lziprecover`, `android-sdk-libsparse-utils`.
    - **Android & DEX:** `jadx-headless-mcp` `0.8.0` (đã xác minh SHA-256), `apktool`, `adb`.
    - **WASM / JS / Network / Signals / SQLite:** WABT `1.0.42`, Wakaru `1.14.0`, `tshark` + `capinfos`, `sigrok-cli`, `mitmproxy` `12.3.1`, Node `24.x` (`DatabaseSync` `limits`), plus skill `reverse-engineer-anything`.
 

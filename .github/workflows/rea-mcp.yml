@@ -203,6 +203,10 @@ jobs:
       WABT_URL: https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz
       WAKARU_URL: https://github.com/pionxzh/wakaru/releases/download/v1.14.0/wakaru-linux-x64.tar.gz
       MITMPROXY_URL: https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz
+      UNBLOB_WHL_URL: https://github.com/onekey-sec/unblob/releases/download/26.6.4/unblob-26.6.4-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+      SASQUATCH_DEB_URL: https://github.com/onekey-sec/sasquatch/releases/download/sasquatch-v4.5.1-6/sasquatch_1.0_amd64.deb
+      BINWALK_REPO: https://github.com/ReFirmLabs/binwalk.git
+      BINWALK_TAG: v3.1.0
       CLOUDFLARED_URL: https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
       NGROK_URL: https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
       GHIDRA_HEADLESS_MAXMEM: "6G"
@@ -228,7 +232,15 @@ jobs:
           sudo apt-get update -qq
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends \
             procps util-linux binutils binutils-multiarch gdb yara apktool \
-            tshark sigrok-cli adb python3-venv unzip xz-utils zstd
+            tshark sigrok-cli adb python3-venv unzip xz-utils zstd \
+            android-sdk-libsparse-utils e2fsprogs p7zip-full unar lzop lziprecover \
+            squashfs-tools lz4 libmagic1t64 libfontconfig1-dev libfreetype-dev \
+            libbz2-dev liblzma-dev pkg-config build-essential
+          if ! command -v sasquatch >/dev/null 2>&1; then
+            curl -fsSL "$SASQUATCH_DEB_URL" -o "$RUNNER_TEMP/sasquatch.deb"
+            sudo dpkg -i "$RUNNER_TEMP/sasquatch.deb" || DEBIAN_FRONTEND=noninteractive sudo apt-get install -f -y -qq
+            rm -f "$RUNNER_TEMP/sasquatch.deb"
+          fi
           echo "REA_APKTOOL_COMMAND=$(command -v apktool)" >> "$GITHUB_ENV"
           echo "REA_YARA_COMMAND=$(command -v yara)" >> "$GITHUB_ENV"
           echo "REA_TSHARK_COMMAND=$(command -v tshark)" >> "$GITHUB_ENV"
@@ -345,6 +357,9 @@ jobs:
           fi
 
           # Install bundled morluto/rea skill cleanly on headless runner
+          if [ "$CACHED_VER" != "$TARGET_VER" ] && [ -d "$PREFIX/node_modules/rea-agents/skills/reverse-engineer-anything" ]; then
+            rm -rf "$HOME/.agents/skills/reverse-engineer-anything"
+          fi
           "$PREFIX/node_modules/.bin/rea" setup --yes --skill --json || true
           if [ ! -f "$HOME/.agents/skills/reverse-engineer-anything/SKILL.md" ] && [ -d "$PREFIX/node_modules/rea-agents/skills/reverse-engineer-anything" ]; then
             mkdir -p "$HOME/.agents/skills"
@@ -366,12 +381,14 @@ jobs:
           path: ${{ runner.temp }}/rea-tool
           key: v2-rea-agents-${{ steps.rea_install.outputs.version }}-linux-x64
 
-      - name: Restore official RE toolchains cache (JDK 25, Ghidra 12.2, JADX, Rizin, WABT, Wakaru, Mitmproxy, pwntools)
+      - name: Restore official RE toolchains cache (JDK 25, Ghidra 12.2, JADX, Rizin, WABT, Wakaru, Mitmproxy, pwntools, Binwalk 3.1.0, Unblob 26.6.4)
         id: tools_cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/tools
-          key: v2-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1
+          key: v3-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1-bw3.1.0-ub26.6.4
+          restore-keys: |
+            v2-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1
 
       - name: Install & verify official RE providers (on cache miss or incomplete)
         shell: bash
@@ -470,6 +487,37 @@ jobs:
           fi
           "$TOOLS/pwn-venv/bin/python" -c "import pwn; print('pwntools OK')"
 
+          # 9. Binwalk 3.1.0 (build from source, cached in $TOOLS/binwalk/binwalk)
+          BINWALK_BIN="$TOOLS/binwalk/binwalk"
+          if [ ! -x "$BINWALK_BIN" ] || ! "$BINWALK_BIN" --version 2>/dev/null | grep -qE '^binwalk 3\.1\.'; then
+            rm -rf "$TOOLS/binwalk" "$RUNNER_TEMP/binwalk-src"
+            mkdir -p "$TOOLS/binwalk"
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+            git clone --branch "$BINWALK_TAG" --depth 1 "$BINWALK_REPO" "$RUNNER_TEMP/binwalk-src"
+            cargo build --release --manifest-path "$RUNNER_TEMP/binwalk-src/Cargo.toml"
+            cp "$RUNNER_TEMP/binwalk-src/target/release/binwalk" "$BINWALK_BIN"
+            chmod +x "$BINWALK_BIN"
+            rm -rf "$RUNNER_TEMP/binwalk-src"
+          fi
+          "$BINWALK_BIN" --version | grep -qE '^binwalk 3\.1\.'
+          "$BINWALK_BIN" --version
+
+          # 10. Unblob 26.6.4 (official wheel in dedicated Python venv)
+          UNBLOB_BIN="$TOOLS/unblob-venv/bin/unblob"
+          if [ ! -x "$UNBLOB_BIN" ] || ! "$UNBLOB_BIN" --version 2>/dev/null | grep -qE '^26\.6\.'; then
+            rm -rf "$TOOLS/unblob-venv"
+            python3 -m venv "$TOOLS/unblob-venv"
+            UNBLOB_WHL="$RUNNER_TEMP/$(basename "$UNBLOB_WHL_URL")"
+            curl -fsSL "$UNBLOB_WHL_URL" -o "$UNBLOB_WHL"
+            "$TOOLS/unblob-venv/bin/pip" install --quiet --no-cache-dir "$UNBLOB_WHL"
+            rm -f "$UNBLOB_WHL"
+          fi
+          "$UNBLOB_BIN" --version | grep -qE '^26\.6\.'
+          "$UNBLOB_BIN" --version
+
           {
             echo "JAVA_HOME=$TOOLS/jdk"
             echo "GHIDRA_INSTALL_DIR=$GHIDRA_DIR"
@@ -478,6 +526,8 @@ jobs:
             echo "REA_WAKARU_COMMAND=$WAKARU_BIN"
             echo "REA_MITMDUMP_COMMAND=$MITMDUMP_BIN"
             echo "REA_PWNTOOLS_PYTHON=$TOOLS/pwn-venv/bin/python"
+            echo "REA_BINWALK_COMMAND=$BINWALK_BIN"
+            echo "REA_UNBLOB_COMMAND=$UNBLOB_BIN"
             echo "REA_GHIDRA_CHECKPOINT_DIR=${GITHUB_WORKSPACE}/rea-cache/rea-ckpt"
           } >> "$GITHUB_ENV"
 
@@ -487,6 +537,8 @@ jobs:
             echo "$WABT_BIN_DIR"
             echo "$(dirname "$WAKARU_BIN")"
             echo "$(dirname "$MITMDUMP_BIN")"
+            echo "$TOOLS/binwalk"
+            echo "$TOOLS/unblob-venv/bin"
           } >> "$GITHUB_PATH"
           df -h /
 
@@ -496,7 +548,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/tools
-          key: v2-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1
+          key: v3-rea-tools-linux-x64-jdk25-ghidra12.2-rz0.9.1-wabt1.0.42-wakaru1.14.0-mitm12.3.1-bw3.1.0-ub26.6.4
 
       - name: Verify morluto/rea providers & diagnostics (doctor)
         shell: bash
@@ -504,6 +556,10 @@ jobs:
           set -euo pipefail
           REA_BIN="${RUNNER_TEMP}/rea-tool/node_modules/.bin/rea"
           mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+          echo "binwalk: $("$REA_BINWALK_COMMAND" --version)"
+          echo "unblob: $("$REA_UNBLOB_COMMAND" --version)"
+          "$REA_BINWALK_COMMAND" --version | grep -qE '^binwalk 3\.1\.'
+          "$REA_UNBLOB_COMMAND" --version | grep -qE '^26\.6\.'
           "$REA_BIN" providers --json || true
           DOC_JSON=$("$REA_BIN" doctor --json || true)
           echo "$DOC_JSON"
@@ -830,12 +886,13 @@ jobs:
               wait "$MCP_PID" 2>/dev/null || true
               start_mcp
             else
-              hjson=$(curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
-              if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true' >/dev/null 2>&1; then
+              hjson=$(curl -sf --max-time 12 "http://127.0.0.1:${MCP_PORT}/health?probe=1" 2>/dev/null || true)
+              if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true and .upstream.ping_ok == true' >/dev/null 2>&1; then
                 sleep 5
-                hjson=$(curl -sf --max-time 8 "http://127.0.0.1:${MCP_PORT}/health" 2>/dev/null || true)
-                if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true' >/dev/null 2>&1; then
-                  echo "rea-mcp or morluto/rea unhealthy twice -> restarting"
+                hjson=$(curl -sf --max-time 12 "http://127.0.0.1:${MCP_PORT}/health?probe=1" 2>/dev/null || true)
+                if [ -z "$hjson" ] || ! echo "$hjson" | jq -e '.status == "ok" and .upstream.process_running == true and .upstream.ping_ok == true' >/dev/null 2>&1; then
+                  echo "rea-mcp or morluto/rea unhealthy twice -> restarting (health=${hjson:-<empty>})"
+                  tail -30 "$RUNNER_TEMP/mcp.log" || true
                   kill -TERM "$MCP_PID" 2>/dev/null || true
                   wait "$MCP_PID" 2>/dev/null || true
                   start_mcp
