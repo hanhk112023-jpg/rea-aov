@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://segment-cookbook-soup-franklin.trycloudflare.com/mcp",
-  "health_url": "https://segment-cookbook-soup-franklin.trycloudflare.com/health",
+  "url": "https://cyber-software-facts-programs.trycloudflare.com/mcp",
+  "health_url": "https://cyber-software-facts-programs.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "50452705320",
+  "run_id": "50481985019",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-19T06:15:20Z",
-  "heartbeat_at": "2026-12-19T11:32:28Z",
-  "expires_at": "2026-12-19T11:40:20Z"
+  "started_at": "2026-12-19T11:33:20Z",
+  "heartbeat_at": "2026-12-19T11:33:30Z",
+  "expires_at": "2026-12-19T16:58:20Z"
 }
