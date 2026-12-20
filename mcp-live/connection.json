@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://avoiding-modifications-und-steal.trycloudflare.com/mcp",
-  "health_url": "https://avoiding-modifications-und-steal.trycloudflare.com/health",
+  "url": "https://complicated-muslim-numerous-certified.trycloudflare.com/mcp",
+  "health_url": "https://complicated-muslim-numerous-certified.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "50575602852",
+  "run_id": "50601990081",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-20T03:28:54Z",
-  "heartbeat_at": "2026-12-20T08:29:12Z",
-  "expires_at": "2026-12-20T08:53:54Z"
+  "started_at": "2026-12-20T08:30:56Z",
+  "heartbeat_at": "2026-12-20T08:31:10Z",
+  "expires_at": "2026-12-20T13:55:56Z"
 }
