@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://posting-tank-geology-munich.trycloudflare.com/mcp",
-  "health_url": "https://posting-tank-geology-munich.trycloudflare.com/health",
+  "url": "https://avoiding-modifications-und-steal.trycloudflare.com/mcp",
+  "health_url": "https://avoiding-modifications-und-steal.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "50545923236",
+  "run_id": "50575602852",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-19T22:10:36Z",
-  "heartbeat_at": "2026-12-20T03:25:31Z",
-  "expires_at": "2026-12-20T03:35:36Z"
+  "started_at": "2026-12-20T03:28:54Z",
+  "heartbeat_at": "2026-12-20T03:29:05Z",
+  "expires_at": "2026-12-20T08:53:54Z"
 }
