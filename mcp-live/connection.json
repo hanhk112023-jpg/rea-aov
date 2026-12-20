@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://routine-poison-points-fleet.trycloudflare.com/mcp",
-  "health_url": "https://routine-poison-points-fleet.trycloudflare.com/health",
+  "url": "https://childhood-thompson-numerous-maintaining.trycloudflare.com/mcp",
+  "health_url": "https://childhood-thompson-numerous-maintaining.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "50633157027",
+  "run_id": "50666206193",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-20T13:49:48Z",
-  "heartbeat_at": "2026-12-20T18:55:20Z",
-  "expires_at": "2026-12-20T19:14:48Z"
+  "started_at": "2026-12-20T18:58:45Z",
+  "heartbeat_at": "2026-12-20T18:58:55Z",
+  "expires_at": "2026-12-21T00:23:45Z"
 }
