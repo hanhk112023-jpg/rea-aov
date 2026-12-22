@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": null,
-  "health_url": null,
+  "url": "https://scotia-happen-reservation-plus.trycloudflare.com/mcp",
+  "health_url": "https://scotia-happen-reservation-plus.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-22T18:52:00Z",
-  "heartbeat_at": "2026-12-22T20:10:18Z",
+  "heartbeat_at": "2026-12-22T20:17:33Z",
   "expires_at": "2026-12-23T00:17:00Z"
 }
