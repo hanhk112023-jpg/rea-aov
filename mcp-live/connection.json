@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://ground-solaris-cosmetics-arctic.trycloudflare.com/mcp",
-  "health_url": "https://ground-solaris-cosmetics-arctic.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "50957920085",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-22T02:56:23Z",
-  "heartbeat_at": "2026-12-22T08:22:20Z",
-  "expires_at": "2026-12-22T08:21:23Z"
+  "updated": "2026-12-22T08:22:25Z"
 }
