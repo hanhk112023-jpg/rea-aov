@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "51070197660",
-  "updated": "2026-12-22T18:59:47Z"
+  "service": "morluto/rea",
+  "url": "https://missing-mitchell-singh-pension.trycloudflare.com/mcp",
+  "health_url": "https://missing-mitchell-singh-pension.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "51140804863",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-22T18:52:00Z",
+  "heartbeat_at": "2026-12-22T18:59:49Z",
+  "expires_at": "2026-12-23T00:17:00Z"
 }
