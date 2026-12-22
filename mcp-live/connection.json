@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "50957920085",
-  "updated": "2026-12-22T08:22:25Z"
+  "service": "morluto/rea",
+  "url": "https://updated-yang-recreational-catalyst.trycloudflare.com/mcp",
+  "health_url": "https://updated-yang-recreational-catalyst.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "51007929104",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-22T08:15:49Z",
+  "heartbeat_at": "2026-12-22T08:23:34Z",
+  "expires_at": "2026-12-22T13:40:49Z"
 }
