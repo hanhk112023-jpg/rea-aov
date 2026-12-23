@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://mostly-distances-cigarette-queensland.trycloudflare.com/mcp",
-  "health_url": "https://mostly-distances-cigarette-queensland.trycloudflare.com/health",
+  "url": "https://puzzles-sticky-ist-ash.trycloudflare.com/mcp",
+  "health_url": "https://puzzles-sticky-ist-ash.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51373624218",
+  "run_id": "51438480063",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-23T15:53:08Z",
-  "heartbeat_at": "2026-12-23T21:07:15Z",
-  "expires_at": "2026-12-23T21:18:08Z"
+  "started_at": "2026-12-23T21:11:55Z",
+  "heartbeat_at": "2026-12-23T21:12:12Z",
+  "expires_at": "2026-12-24T02:36:55Z"
 }
