@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://sip-hypothetical-usc-wendy.trycloudflare.com/mcp",
-  "health_url": "https://sip-hypothetical-usc-wendy.trycloudflare.com/health",
+  "url": "https://entering-max-owner-novel.trycloudflare.com/mcp",
+  "health_url": "https://entering-max-owner-novel.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51254109411",
+  "run_id": "51310126618",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-23T05:15:23Z",
-  "heartbeat_at": "2026-12-23T10:35:25Z",
-  "expires_at": "2026-12-23T10:40:23Z"
+  "started_at": "2026-12-23T10:34:39Z",
+  "heartbeat_at": "2026-12-23T10:35:38Z",
+  "expires_at": "2026-12-23T15:59:39Z"
 }
