@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "51538987728",
-  "updated": "2026-12-24T13:14:35Z"
+  "service": "morluto/rea",
+  "url": "https://flush-tables-biographies-skin.trycloudflare.com/mcp",
+  "health_url": "https://flush-tables-biographies-skin.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "51590853328",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-24T13:08:06Z",
+  "heartbeat_at": "2026-12-24T13:16:38Z",
+  "expires_at": "2026-12-24T18:33:06Z"
 }
