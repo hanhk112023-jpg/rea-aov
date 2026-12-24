@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://puzzles-sticky-ist-ash.trycloudflare.com/mcp",
-  "health_url": "https://puzzles-sticky-ist-ash.trycloudflare.com/health",
+  "url": "https://backgrounds-sensor-cultural-jenny.trycloudflare.com/mcp",
+  "health_url": "https://backgrounds-sensor-cultural-jenny.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51438480063",
+  "run_id": "51491539697",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-23T21:11:55Z",
-  "heartbeat_at": "2026-12-24T02:27:07Z",
-  "expires_at": "2026-12-24T02:36:55Z"
+  "started_at": "2026-12-24T02:31:29Z",
+  "heartbeat_at": "2026-12-24T02:31:40Z",
+  "expires_at": "2026-12-24T07:56:29Z"
 }
