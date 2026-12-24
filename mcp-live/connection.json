@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://backgrounds-sensor-cultural-jenny.trycloudflare.com/mcp",
-  "health_url": "https://backgrounds-sensor-cultural-jenny.trycloudflare.com/health",
+  "url": "https://designated-mainstream-hindu-vampire.trycloudflare.com/mcp",
+  "health_url": "https://designated-mainstream-hindu-vampire.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51491539697",
+  "run_id": "51538987728",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-24T02:31:29Z",
-  "heartbeat_at": "2026-12-24T07:46:30Z",
-  "expires_at": "2026-12-24T07:56:29Z"
+  "started_at": "2026-12-24T07:48:56Z",
+  "heartbeat_at": "2026-12-24T07:49:10Z",
+  "expires_at": "2026-12-24T13:13:56Z"
 }
