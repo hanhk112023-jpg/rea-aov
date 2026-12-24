@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://flush-tables-biographies-skin.trycloudflare.com/mcp",
-  "health_url": "https://flush-tables-biographies-skin.trycloudflare.com/health",
+  "url": "https://councils-tommy-adaptor-nevertheless.trycloudflare.com/mcp",
+  "health_url": "https://councils-tommy-adaptor-nevertheless.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51590853328",
+  "run_id": "51639025799",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-24T13:08:06Z",
-  "heartbeat_at": "2026-12-24T17:55:43Z",
-  "expires_at": "2026-12-24T18:33:06Z"
+  "started_at": "2026-12-24T17:59:10Z",
+  "heartbeat_at": "2026-12-24T17:59:27Z",
+  "expires_at": "2026-12-24T23:24:10Z"
 }
