@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://saturn-gmc-specialist-poem.trycloudflare.com/mcp",
-  "health_url": "https://saturn-gmc-specialist-poem.trycloudflare.com/health",
+  "url": "https://prostores-president-gtk-housing.trycloudflare.com/mcp",
+  "health_url": "https://prostores-president-gtk-housing.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51762502990",
+  "run_id": "51801684521",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-25T09:28:23Z",
-  "heartbeat_at": "2026-12-25T14:44:14Z",
-  "expires_at": "2026-12-25T14:53:23Z"
+  "started_at": "2026-12-25T14:47:06Z",
+  "heartbeat_at": "2026-12-25T14:47:16Z",
+  "expires_at": "2026-12-25T20:12:06Z"
 }
