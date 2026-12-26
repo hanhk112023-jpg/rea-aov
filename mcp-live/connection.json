@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "51944352553",
-  "updated": "2026-12-26T17:26:12Z"
+  "service": "morluto/rea",
+  "url": "https://apartment-creation-outputs-awareness.trycloudflare.com/mcp",
+  "health_url": "https://apartment-creation-outputs-awareness.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "51981146017",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-26T17:19:24Z",
+  "heartbeat_at": "2026-12-26T17:27:29Z",
+  "expires_at": "2026-12-26T22:44:24Z"
 }
