@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://posts-nam-cancel-developing.trycloudflare.com/mcp",
-  "health_url": "https://posts-nam-cancel-developing.trycloudflare.com/health",
+  "url": "https://arg-coaching-fabrics-colin.trycloudflare.com/mcp",
+  "health_url": "https://arg-coaching-fabrics-colin.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51910375407",
+  "run_id": "51944352553",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-26T06:42:01Z",
-  "heartbeat_at": "2026-12-26T11:56:56Z",
-  "expires_at": "2026-12-26T12:07:01Z"
+  "started_at": "2026-12-26T12:00:45Z",
+  "heartbeat_at": "2026-12-26T12:01:10Z",
+  "expires_at": "2026-12-26T17:25:45Z"
 }
