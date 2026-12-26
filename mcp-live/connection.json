@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://purchases-magic-vessel-motorcycles.trycloudflare.com/mcp",
-  "health_url": "https://purchases-magic-vessel-motorcycles.trycloudflare.com/health",
+  "url": "https://pdas-seven-states-drum.trycloudflare.com/mcp",
+  "health_url": "https://pdas-seven-states-drum.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "51840558946",
+  "run_id": "51876787474",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-25T20:05:47Z",
-  "heartbeat_at": "2026-12-26T01:21:00Z",
-  "expires_at": "2026-12-26T01:30:47Z"
+  "started_at": "2026-12-26T01:23:44Z",
+  "heartbeat_at": "2026-12-26T01:23:54Z",
+  "expires_at": "2026-12-26T06:48:44Z"
 }
