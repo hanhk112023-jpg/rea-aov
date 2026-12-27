@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://cove-sets-regulation-doing.trycloudflare.com/mcp",
-  "health_url": "https://cove-sets-regulation-doing.trycloudflare.com/health",
+  "url": "https://guarantee-rca-extension-proposal.trycloudflare.com/mcp",
+  "health_url": "https://guarantee-rca-extension-proposal.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "52018944723",
+  "run_id": "52053380898",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-26T22:39:28Z",
-  "heartbeat_at": "2026-12-27T03:54:42Z",
-  "expires_at": "2026-12-27T04:04:28Z"
+  "started_at": "2026-12-27T03:57:52Z",
+  "heartbeat_at": "2026-12-27T03:58:02Z",
+  "expires_at": "2026-12-27T09:22:52Z"
 }
