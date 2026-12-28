@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": "https://volvo-queue-equivalent-joint.trycloudflare.com/mcp",
-  "health_url": "https://volvo-queue-equivalent-joint.trycloudflare.com/health",
+  "url": null,
+  "health_url": null,
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-28T16:56:42Z",
-  "heartbeat_at": "2026-12-28T18:22:44Z",
+  "heartbeat_at": "2026-12-28T18:38:59Z",
   "expires_at": "2026-12-28T22:21:42Z"
 }
