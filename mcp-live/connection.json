@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://payments-alumni-guest-with.trycloudflare.com/mcp",
-  "health_url": "https://payments-alumni-guest-with.trycloudflare.com/health",
+  "url": "https://router-chef-meter-fwd.trycloudflare.com/mcp",
+  "health_url": "https://router-chef-meter-fwd.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "52198599018",
+  "run_id": "52237736963",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-28T00:59:06Z",
-  "heartbeat_at": "2026-12-28T06:14:08Z",
-  "expires_at": "2026-12-28T06:24:06Z"
+  "started_at": "2026-12-28T06:18:50Z",
+  "heartbeat_at": "2026-12-28T06:19:01Z",
+  "expires_at": "2026-12-28T11:43:50Z"
 }
