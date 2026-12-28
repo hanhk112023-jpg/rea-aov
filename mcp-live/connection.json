@@ -1,7 +1,17 @@
 {
-  "url": null,
-  "health_url": null,
-  "ready": false,
-  "run_id": "52341423962",
-  "updated": "2026-12-28T22:22:39Z"
+  "service": "morluto/rea",
+  "url": "https://mandate-expired-rules-makers.trycloudflare.com/mcp",
+  "health_url": "https://mandate-expired-rules-makers.trycloudflare.com/health",
+  "transport": "streamable-http",
+  "auth_required": false,
+  "tunnel_mode": "cloudflare-quick",
+  "ready": true,
+  "run_id": "52398553794",
+  "rea_agents_version": "7.2.0",
+  "rea_target_version": "7.2.0",
+  "rea_update_fallback": false,
+  "tools_count": 288,
+  "started_at": "2026-12-28T22:28:01Z",
+  "heartbeat_at": "2026-12-28T22:36:01Z",
+  "expires_at": "2026-12-29T03:53:01Z"
 }
