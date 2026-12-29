@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://helicopter-technologies-serum-classroom.trycloudflare.com/mcp",
-  "health_url": "https://helicopter-technologies-serum-classroom.trycloudflare.com/health",
+  "url": "https://pittsburgh-duty-vids-oops.trycloudflare.com/mcp",
+  "health_url": "https://pittsburgh-duty-vids-oops.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "52396608335",
+  "run_id": "52445872692",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-28T22:48:56Z",
-  "heartbeat_at": "2026-12-29T04:04:28Z",
-  "expires_at": "2026-12-29T04:13:56Z"
+  "started_at": "2026-12-29T04:07:27Z",
+  "heartbeat_at": "2026-12-29T04:07:40Z",
+  "expires_at": "2026-12-29T09:32:27Z"
 }
