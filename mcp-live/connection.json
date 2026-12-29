@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://drew-masters-employee-scripting.trycloudflare.com/mcp",
-  "health_url": "https://drew-masters-employee-scripting.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "52543838268",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-29T14:43:42Z",
-  "heartbeat_at": "2026-12-29T20:05:45Z",
-  "expires_at": "2026-12-29T20:08:42Z"
+  "updated": "2026-12-29T20:08:52Z"
 }
