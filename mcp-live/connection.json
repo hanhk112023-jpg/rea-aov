@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://pittsburgh-duty-vids-oops.trycloudflare.com/mcp",
-  "health_url": "https://pittsburgh-duty-vids-oops.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "52445872692",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-29T04:07:27Z",
-  "heartbeat_at": "2026-12-29T09:32:53Z",
-  "expires_at": "2026-12-29T09:32:27Z"
+  "updated": "2026-12-29T09:32:57Z"
 }
