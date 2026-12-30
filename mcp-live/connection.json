@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://terrace-aspects-determines-chemistry.trycloudflare.com/mcp",
-  "health_url": "https://terrace-aspects-determines-chemistry.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "52697223937",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-30T06:49:04Z",
-  "heartbeat_at": "2026-12-30T12:13:15Z",
-  "expires_at": "2026-12-30T12:14:04Z"
+  "updated": "2026-12-30T12:14:21Z"
 }
