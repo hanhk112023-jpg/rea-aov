@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
   "url": null,
   "health_url": null,
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "ready": false,
   "run_id": "52746099203",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2026-12-30T12:06:32Z",
-  "heartbeat_at": "2026-12-30T17:34:11Z",
-  "expires_at": "2026-12-30T17:31:32Z"
+  "updated": "2026-12-30T17:34:20Z"
 }
