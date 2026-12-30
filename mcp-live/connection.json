@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": "https://regarded-brunette-praise-anaheim.trycloudflare.com/mcp",
-  "health_url": "https://regarded-brunette-praise-anaheim.trycloudflare.com/health",
+  "url": null,
+  "health_url": null,
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-30T01:21:22Z",
-  "heartbeat_at": "2026-12-30T02:49:28Z",
+  "heartbeat_at": "2026-12-30T03:05:42Z",
   "expires_at": "2026-12-30T06:46:22Z"
 }
