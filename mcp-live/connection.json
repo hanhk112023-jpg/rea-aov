@@ -1,7 +1,7 @@
 {
   "service": "morluto/rea",
-  "url": "https://spyware-economies-beaver-whereas.trycloudflare.com/mcp",
-  "health_url": "https://spyware-economies-beaver-whereas.trycloudflare.com/health",
+  "url": "https://antibodies-arrangement-tackle-vancouver.trycloudflare.com/mcp",
+  "health_url": "https://antibodies-arrangement-tackle-vancouver.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
@@ -12,6 +12,6 @@
   "rea_update_fallback": false,
   "tools_count": 288,
   "started_at": "2026-12-30T17:37:37Z",
-  "heartbeat_at": "2026-12-30T22:50:02Z",
+  "heartbeat_at": "2026-12-30T22:59:58Z",
   "expires_at": "2026-12-30T23:02:37Z"
 }
