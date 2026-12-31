@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://debate-cameras-demands-danny.trycloudflare.com/mcp",
-  "health_url": "https://debate-cameras-demands-danny.trycloudflare.com/health",
+  "url": "https://meaningful-else-gate-retreat.trycloudflare.com/mcp",
+  "health_url": "https://meaningful-else-gate-retreat.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "52941276251",
+  "run_id": "52986108555",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-31T09:42:24Z",
-  "heartbeat_at": "2026-12-31T14:57:44Z",
-  "expires_at": "2026-12-31T15:07:24Z"
+  "started_at": "2026-12-31T15:01:19Z",
+  "heartbeat_at": "2026-12-31T15:01:44Z",
+  "expires_at": "2026-12-31T20:26:19Z"
 }
