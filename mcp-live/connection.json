@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://temporal-scholarships-diagram-humanity.trycloudflare.com/mcp",
-  "health_url": "https://temporal-scholarships-diagram-humanity.trycloudflare.com/health",
+  "url": "https://pursuant-images-cluster-childrens.trycloudflare.com/mcp",
+  "health_url": "https://pursuant-images-cluster-childrens.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "53136762525",
+  "run_id": "53173699131",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2027-01-01T12:16:17Z",
-  "heartbeat_at": "2027-01-01T17:33:28Z",
-  "expires_at": "2027-01-01T17:41:17Z"
+  "started_at": "2027-01-01T17:34:23Z",
+  "heartbeat_at": "2027-01-01T17:35:13Z",
+  "expires_at": "2027-01-01T22:59:23Z"
 }
