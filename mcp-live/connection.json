@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://worldcat-spam-manual-col.trycloudflare.com/mcp",
-  "health_url": "https://worldcat-spam-manual-col.trycloudflare.com/health",
+  "url": "https://keyboards-pittsburgh-janet-newspapers.trycloudflare.com/mcp",
+  "health_url": "https://keyboards-pittsburgh-janet-newspapers.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "53031879161",
+  "run_id": "53070027484",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2026-12-31T20:19:11Z",
-  "heartbeat_at": "2027-01-01T01:35:04Z",
-  "expires_at": "2027-01-01T01:44:11Z"
+  "started_at": "2027-01-01T01:37:53Z",
+  "heartbeat_at": "2027-01-01T01:38:04Z",
+  "expires_at": "2027-01-01T07:02:53Z"
 }
