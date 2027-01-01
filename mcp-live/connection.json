@@ -1,17 +1,7 @@
 {
-  "service": "morluto/rea",
-  "url": "https://specials-fluid-homeland-knights.trycloudflare.com/mcp",
-  "health_url": "https://specials-fluid-homeland-knights.trycloudflare.com/health",
-  "transport": "streamable-http",
-  "auth_required": false,
-  "tunnel_mode": "cloudflare-quick",
-  "ready": true,
+  "url": null,
+  "health_url": null,
+  "ready": false,
   "run_id": "53103326120",
-  "rea_agents_version": "7.2.0",
-  "rea_target_version": "7.2.0",
-  "rea_update_fallback": false,
-  "tools_count": 288,
-  "started_at": "2027-01-01T06:57:21Z",
-  "heartbeat_at": "2027-01-01T12:22:55Z",
-  "expires_at": "2027-01-01T12:22:21Z"
+  "updated": "2027-01-01T12:23:00Z"
 }
