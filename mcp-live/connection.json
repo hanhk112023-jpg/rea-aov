@@ -1,17 +1,17 @@
 {
   "service": "morluto/rea",
-  "url": "https://discretion-aquatic-erik-specialists.trycloudflare.com/mcp",
-  "health_url": "https://discretion-aquatic-erik-specialists.trycloudflare.com/health",
+  "url": "https://stood-bell-fame-needle.trycloudflare.com/mcp",
+  "health_url": "https://stood-bell-fame-needle.trycloudflare.com/health",
   "transport": "streamable-http",
   "auth_required": false,
   "tunnel_mode": "cloudflare-quick",
   "ready": true,
-  "run_id": "53278406512",
+  "run_id": "53312594635",
   "rea_agents_version": "7.2.0",
   "rea_target_version": "7.2.0",
   "rea_update_fallback": false,
   "tools_count": 288,
-  "started_at": "2027-01-02T09:30:12Z",
-  "heartbeat_at": "2027-01-02T14:46:31Z",
-  "expires_at": "2027-01-02T14:55:12Z"
+  "started_at": "2027-01-02T14:48:41Z",
+  "heartbeat_at": "2027-01-02T14:48:55Z",
+  "expires_at": "2027-01-02T20:13:41Z"
 }
